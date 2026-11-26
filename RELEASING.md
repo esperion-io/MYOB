@@ -299,7 +299,7 @@ These are done on Render, not from a development machine. Since 25 Nov 2026 prod
    node scripts/stage-check.mjs capture ../captures/<version>-before --base prod
    git push origin main
    ```
-2. Wait for `/sync/status` to report the new `release.version`. That takes about 8 minutes, and `npm test` now runs in the build.
+2. Wait for `/sync/status` to report the new `release.version`. For 1.15–1.19 that took about a minute after the push. `npm test` is meant to run in the build, but only Render's Build Command (Before the first deploy, item 0, not yet confirmed) shows whether it does.
 3. Capture again and diff:
    ```sh
    node scripts/stage-check.mjs capture ../captures/<version>-after --base prod
