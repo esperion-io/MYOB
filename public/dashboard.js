@@ -72,8 +72,8 @@ const UI_VERSION = "1.20.0";
 const RELEASES = [
   {
     version: "1.20.0",
-    // Set to the ship date when it ships (planned Tue 15 Dec 2026).
-    date: "2026-12-15",
+    // The ship date: pushed after midnight NZ on 2-3 Dec 2026 (planned for Tue 15 Dec).
+    date: "2026-12-03",
     stage: "Stage 22: Sign in as yourself",
     title: "Everyone signs in as themselves, and sees only their own pages",
     summary: "The shared access key is replaced by personal sign-ins: staff use their name and a 4-digit code, admins an email and password. Each person sees the pages they've been given, and every change is recorded against whoever made it.",
