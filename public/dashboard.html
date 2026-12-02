@@ -11,8 +11,13 @@
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/dashboard.css" />
+    <!-- The Users and Activity pages (1.20). -->
+    <link rel="stylesheet" href="/admin.css" />
   </head>
-  <body>
+  <!-- "signed-out" keeps the whole page out of sight until dashboard.js knows
+       who is signed in, and puts it back out of sight the moment they are not.
+       The sign-in screen at the foot of this file is what shows instead. -->
+  <body class="signed-out">
     <div class="app">
       <aside class="side">
         <img
@@ -30,14 +35,26 @@
           <a href="#/purchasing" data-route="purchasing">Purchasing</a>
           <a href="#/counts" data-route="counts">Stock counts</a>
           <a href="#/data" data-route="data">Data &amp; Sync</a>
+          <a href="#/users" data-route="users">Users</a>
+          <a href="#/activity" data-route="activity">Activity</a>
         </nav>
         <div class="side-foot">
+          <!-- Who this page belongs to right now (1.20). Switch user is the
+               one way out on a shared PC: it signs this person out and every
+               open tab goes back to the sign-in screen. -->
+          <div class="side-user" id="side-user" hidden>
+            <p class="side-user-name">Signed in as <strong id="side-user-name"></strong></p>
+            <div class="side-user-actions">
+              <button class="btn small" id="switch-user" type="button">Switch user</button>
+              <button class="side-link help-btn" id="change-password" type="button" hidden>Change password</button>
+            </div>
+          </div>
           <div class="sync-chip" id="sync-chip">
             <span class="dot" id="sync-dot"></span>
             <span id="sync-chip-text">Checking data…</span>
           </div>
           <button class="side-link help-btn" id="help-open" type="button">What do these terms mean?</button>
-          <a class="side-link" href="/">Connection console</a>
+          <a class="side-link" id="console-link" href="/" hidden>Connection console</a>
           <p class="side-note">Read-only MYOB. No data is ever written back.</p>
           <!-- Which release this tab is running. Filled by renderVersionFooter():
                this tab's own version, the server's commit, and What's new. -->
@@ -51,6 +68,14 @@
         <div class="release-banner" id="release-banner" role="alert" hidden>
           <span id="release-banner-text"></span>
           <button class="btn small primary" id="release-reload" type="button">Reload</button>
+        </div>
+        <!-- Said once, straight after signing in: wrong codes tried on this
+             login from somewhere else, or typed on this computer just before
+             the sign-in. Also where Switch user says it could not reach the
+             server. It stays until it is closed. -->
+        <div class="session-note" id="session-note" role="alert" hidden>
+          <span id="session-note-text"></span>
+          <button class="btn small" id="session-note-close" type="button">OK</button>
         </div>
         <!--
           The two P3 controls. Deliberately separate and visually distinct:
@@ -139,14 +164,93 @@
       <div id="help-body"></div>
     </aside>
 
-    <div class="overlay" id="key-overlay" hidden>
-      <form class="key-card" id="key-form">
-        <h2>Dashboard access</h2>
-        <p>Enter the Allied dashboard access key to continue.</p>
-        <input type="password" id="key-input" placeholder="Access key" autocomplete="off" />
-        <button class="btn primary" type="submit">Unlock</button>
-        <p class="key-error" id="key-error" hidden>That key was not accepted.</p>
+    <!-- The last minute before an idle login signs itself out (1.20). -->
+    <div class="idle-banner" id="idle-banner" role="status" hidden>
+      You'll be signed out in a minute. Move the mouse to stay signed in.
+    </div>
+
+    <!--
+      The sign-in screen (1.20). It replaces the access-key box.
+
+      Opaque and above everything else, drawers and messages included: on a
+      shared PC nothing of the last person's page may show through. It is up
+      from the first paint (the Loading line) and comes down only once
+      dashboard.js has a signed-in person to draw the page for. One of four
+      things shows in it at a time: the Loading line, the sign-in form, the
+      password form, or a message with a Reload button.
+    -->
+    <div class="gate" id="gate">
+      <p class="gate-wait" id="gate-wait">Loading…</p>
+
+      <!-- Staff type a name and a 4-digit code; "Admin sign-in" swaps the
+           two boxes for an email and a password. novalidate: the form says
+           what is missing in its own words, in the red line. -->
+      <form class="gate-card" id="signin-form" novalidate hidden>
+        <img class="gate-logo" src="/brand/allied-fastenings.png" alt="Allied Fastenings" width="300" height="69" />
+        <h2 id="signin-title">Sign in</h2>
+        <p class="gate-note" id="signin-note" hidden></p>
+
+        <div class="gate-fields" id="signin-staff">
+          <label for="signin-name">Your name</label>
+          <input type="text" id="signin-name" maxlength="40" autocomplete="off" autocapitalize="words"
+                 autocorrect="off" spellcheck="false" />
+          <label for="signin-code">4-digit code</label>
+          <!-- A text box masked in the stylesheet, not type="password": on a
+               shared PC the browser must not offer to save anyone's code. -->
+          <input type="text" id="signin-code" class="gate-code" inputmode="numeric" maxlength="4"
+                 autocomplete="off" />
+          <p class="gate-hint">Five wrong codes lock a login until an admin unlocks it.</p>
+        </div>
+
+        <div class="gate-fields" id="signin-admin" hidden>
+          <label for="signin-email">Email</label>
+          <input type="email" id="signin-email" maxlength="200" autocomplete="username" autocapitalize="none"
+                 spellcheck="false" />
+          <label for="signin-password">Password</label>
+          <input type="password" id="signin-password" maxlength="200" autocomplete="current-password" />
+          <!-- autocomplete="off": a browser must not put the tick back after
+               a reload for the next person to sign in under. -->
+          <label class="gate-check">
+            <input type="checkbox" id="signin-remember" autocomplete="off" />
+            <span>Keep me signed in on this computer for 30 days</span>
+          </label>
+          <p class="gate-hint">Only tick this on your own computer.</p>
+        </div>
+
+        <p class="gate-error" id="signin-error" role="alert" hidden></p>
+        <button class="btn primary gate-submit" id="signin-submit" type="submit">Sign in</button>
+        <p class="gate-hint" id="signin-no-login">No login yet? Ask an admin.</p>
+        <button class="linkish gate-switch" id="signin-kind" type="button">Admin sign-in</button>
       </form>
+
+      <!-- An admin choosing a password: forced at the first sign-in after
+           someone else set it, or from Change password in the sidebar. -->
+      <form class="gate-card" id="password-form" novalidate hidden>
+        <h2>Choose your password</h2>
+        <p class="gate-lede" id="password-lede"></p>
+        <!-- Not shown: tells a password manager which login the new password belongs to. -->
+        <input type="email" id="password-email" autocomplete="username" readonly hidden />
+        <div class="gate-fields">
+          <label for="password-current">Current password</label>
+          <input type="password" id="password-current" maxlength="200" autocomplete="current-password" />
+          <label for="password-next">New password</label>
+          <input type="password" id="password-next" maxlength="200" autocomplete="new-password" />
+          <label for="password-repeat">New password again</label>
+          <input type="password" id="password-repeat" maxlength="200" autocomplete="new-password" />
+          <p class="gate-hint">At least 12 characters, and not your name or email address.</p>
+        </div>
+        <p class="gate-error" id="password-error" role="alert" hidden></p>
+        <button class="btn primary gate-submit" id="password-submit" type="submit">Save password</button>
+        <button class="linkish gate-switch" id="password-leave" type="button">Cancel</button>
+      </form>
+
+      <!-- Anything that needs a reload rather than a sign-in: the dashboard
+           was updated or changed back, or it could not be reached. -->
+      <div class="gate-card" id="gate-message" role="alert" hidden>
+        <h2>Allied dashboard</h2>
+        <p class="gate-lede" id="gate-message-text"></p>
+        <button class="btn primary gate-submit" id="gate-reload" type="button">Reload</button>
+      </div>
     </div>
 
     <script type="module" src="/dashboard.js"></script>

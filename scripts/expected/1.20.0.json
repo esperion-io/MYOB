@@ -1,0 +1,13 @@
+{
+  "version": "1.20.0",
+  "stage": "Stage 22: Sign in as yourself",
+  "note": "1.20 changes who may call each route and who is recorded against a save, not what any GET under /api/insights answers. stage-check reads with the tooling key (TOOLING_ACCESS_KEY, sent as DASHBOARD_KEY), which is served every GET under /api/insights whatever its permission, so a capture holds the same files as on 1.19 and each must be identical. /sync/status gains no field for that key (only a request carrying the old shared key is answered with the release block alone), and Sync now still reports its trigger as \"dashboard\" in recentRuns. The three new tables (platform_users, platform_sessions, platform_auth_meta), the new index and the new change-log rows are read by no captured route. Every capture must be identical apart from the release block /sync/status reports. On production the capture before the deploy (1.19) is taken with the old key and the one after it (1.20) with the tooling key: RELEASING.md, Stage 22 deploy.",
+  "reviewed": "Checked on 2 Dec 2026 on the local copy (allied_dev, refreshed from production at 23:01 NZ) through the local preview on port 3112, GET only. After ANALYZE on the freshly restored copy (an autoanalyze part-way through the first set had changed query plans: float sums in their last digit and the order of rows that tie, on 1.19 against itself), main (1.19.0, e98b230) captured as captures/20261202-main-e98b230-analyzed and this tree (1.20.0) with DASHBOARD_KEY=local-preview-key as captures/20261202-stage22-1.20.0-analyzed, back to back. diff with this list: 1 difference (sync-status.json release.version 1.19.0 -> 1.20.0), allowed; 0 not allowed. Rollback case: main restarted on the same copy after 1.20 had booted and written to it (logins, sign-in checks), captured as captures/20261202-main-e98b230-analyzed-rollback: 0 differences against the first capture. Earlier: 1 Dec 2026, captures/20261201-*-final, the same result. Re-take both captures if the tree changes before the deploy.",
+  "allow": [
+    {
+      "file": "sync-status.json",
+      "path": "release",
+      "why": "every deploy reports its own version (1.19.0 -> 1.20.0) and commit"
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 import { businessToday } from "./businessDate.js";
 import type { PoolClient } from "pg";
+import { actorName } from "../auth/actor.js";
 import { getPool } from "../db.js";
 import { ensureInsightsSchema } from "../sync/schema.js";
 import { cartStateAll, cartStateOf, inTransaction, logChange } from "./changeLog.js";
@@ -1242,6 +1243,11 @@ export function kitDoubleOrderItems(
  *
  * The "keep my earlier pick" acknowledgement belongs to the decision it was
  * given for, so anything that replaces that decision clears it.
+ *
+ * updated_by is whoever is signed in (1.20, auth/actor.ts), passed to each
+ * statement as a parameter; until then it was the fixed word "dashboard". A
+ * row that is updated takes the name of the person updating it, so it names
+ * the last person to touch the line, not the first.
  */
 const clearPickAck = (db: PoolClient, itemUid: string | null) =>
   itemUid
@@ -1296,8 +1302,8 @@ export async function setCartLine(params: {
       if (splits.length === 1 && splits[0].supplier_uid === params.supplierUid) {
         await client.query(
           `INSERT INTO platform_cart_item_off (item_uid, taken_off_at, updated_by)
-           VALUES ($1, NOW(), 'dashboard') ON CONFLICT (item_uid) DO NOTHING`,
-          [params.itemUid],
+           VALUES ($1, NOW(), $2) ON CONFLICT (item_uid) DO NOTHING`,
+          [params.itemUid, actorName()],
         );
         return;
       }
@@ -1310,7 +1316,7 @@ export async function setCartLine(params: {
      */
     await client.query(
       `INSERT INTO platform_purchase_cart (item_uid, supplier_uid, qty, state, note, updated_by, updated_at)
-       VALUES ($1, $2, $3, COALESCE($4, 'edited'), $5, 'dashboard', NOW())
+       VALUES ($1, $2, $3, COALESCE($4, 'edited'), $5, $6, NOW())
        ON CONFLICT (item_uid, supplier_uid) DO UPDATE SET
          qty = COALESCE(EXCLUDED.qty, platform_purchase_cart.qty),
          state = CASE
@@ -1319,8 +1325,9 @@ export async function setCartLine(params: {
            ELSE COALESCE($4, platform_purchase_cart.state)
          END,
          note = COALESCE(EXCLUDED.note, platform_purchase_cart.note),
+         updated_by = EXCLUDED.updated_by,
          updated_at = NOW()`,
-      [params.itemUid, params.supplierUid, params.qty ?? null, params.state ?? null, params.note ?? null],
+      [params.itemUid, params.supplierUid, params.qty ?? null, params.state ?? null, params.note ?? null, actorName()],
     );
     // Striking a line changes the decision; a quantity or note does not.
     if (params.state === "removed") await clearPickAck(client, params.itemUid);
@@ -1343,9 +1350,10 @@ export async function selectCartSupplier(itemUid: string, supplierUid: string): 
     );
     await client.query(
       `INSERT INTO platform_purchase_cart (item_uid, supplier_uid, qty, state, updated_by, updated_at)
-       VALUES ($1, $2, $3, 'selected', 'dashboard', NOW())
-       ON CONFLICT (item_uid, supplier_uid) DO UPDATE SET qty = $3, state = 'selected', updated_at = NOW()`,
-      [itemUid, supplierUid, keepQty],
+       VALUES ($1, $2, $3, 'selected', $4, NOW())
+       ON CONFLICT (item_uid, supplier_uid) DO UPDATE SET
+         qty = $3, state = 'selected', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [itemUid, supplierUid, keepQty, actorName()],
     );
     await clearPickAck(client, itemUid);
   });
@@ -1380,10 +1388,10 @@ export async function splitCartItem(
     for (const p of parts) {
       await client.query(
         `INSERT INTO platform_purchase_cart (item_uid, supplier_uid, qty, state, updated_by, updated_at)
-         VALUES ($1, $2, $3, 'split', 'dashboard', NOW())
+         VALUES ($1, $2, $3, 'split', $4, NOW())
          ON CONFLICT (item_uid, supplier_uid) DO UPDATE SET
-           qty = EXCLUDED.qty, state = 'split', updated_at = NOW()`,
-        [itemUid, p.supplierUid, p.qty],
+           qty = EXCLUDED.qty, state = 'split', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+        [itemUid, p.supplierUid, p.qty, actorName()],
       );
     }
     await clearPickAck(client, itemUid);
@@ -1422,8 +1430,8 @@ export async function takeCartItemOff(itemUid: string): Promise<void> {
   await cartWrite(itemUid, "take_off", null, async (client) => {
     await client.query(
       `INSERT INTO platform_cart_item_off (item_uid, taken_off_at, updated_by)
-       VALUES ($1, NOW(), 'dashboard') ON CONFLICT (item_uid) DO NOTHING`,
-      [itemUid],
+       VALUES ($1, NOW(), $2) ON CONFLICT (item_uid) DO NOTHING`,
+      [itemUid, actorName()],
     );
   });
 }
@@ -1474,9 +1482,10 @@ export async function usePreferredSupplier(itemUid: string): Promise<void> {
     if (carry != null)
       await client.query(
         `INSERT INTO platform_purchase_cart (item_uid, supplier_uid, qty, state, updated_by, updated_at)
-         VALUES ($1, $2, $3, 'edited', 'dashboard', NOW())
-         ON CONFLICT (item_uid, supplier_uid) DO UPDATE SET qty = $3, state = 'edited', updated_at = NOW()`,
-        [itemUid, preferredUid, carry],
+         VALUES ($1, $2, $3, 'edited', $4, NOW())
+         ON CONFLICT (item_uid, supplier_uid) DO UPDATE SET
+           qty = $3, state = 'edited', updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+        [itemUid, preferredUid, carry, actorName()],
       );
     await clearPickAck(client, itemUid);
   });
@@ -1664,8 +1673,8 @@ export async function undoCartDecision(itemUid: string): Promise<void> {
     const home = (await loadSourcing(client, [itemUid])).optionsFor(itemUid)[0]?.supplierUid ?? NO_SUPPLIER.supplierUid;
     await client.query(
       `INSERT INTO platform_purchase_cart (item_uid, supplier_uid, qty, state, updated_by, updated_at)
-       VALUES ($1, $2, $3, 'edited', 'dashboard', NOW())`,
-      [itemUid, home, keepQty],
+       VALUES ($1, $2, $3, 'edited', $4, NOW())`,
+      [itemUid, home, keepQty, actorName()],
     );
   });
 }

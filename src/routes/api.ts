@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { asyncRoute, can, open, protect } from "../auth/middleware.js";
 import {
   getCompanyInfo,
   listInventoryItems,
@@ -10,11 +11,24 @@ import { getActiveConnection, loadStore } from "../store/connections.js";
 
 export const apiRouter = Router();
 
-apiRouter.get("/health", (_req, res) => {
+/*
+ * Live MYOB, for admins only (1.20), and the uptime check.
+ *
+ * Every route but /health calls MYOB with Allied's own connection, or shows
+ * whose it is, and returns what MYOB says unfiltered: costs, stock values,
+ * the company file. The dashboard calls none of them; the Connection
+ * console, which is for admins, calls one.
+ *
+ * /health stays open so an uptime check needs no sign-in. It answers nothing
+ * but `{ ok: true }`.
+ */
+apiRouter.use(protect);
+
+apiRouter.get("/health", open("uptime check"), (_req, res) => {
   res.json({ ok: true });
 });
 
-apiRouter.get("/company", async (_req, res) => {
+apiRouter.get("/company", can("admin"), async (_req, res) => {
   try {
     const connection = await getActiveConnection();
     if (!connection) {
@@ -28,7 +42,7 @@ apiRouter.get("/company", async (_req, res) => {
   }
 });
 
-apiRouter.get("/companies", async (_req, res) => {
+apiRouter.get("/companies", can("admin"), asyncRoute(async (_req, res) => {
   const store = await loadStore();
   res.json({
     activeBusinessId: store.activeBusinessId,
@@ -39,9 +53,9 @@ apiRouter.get("/companies", async (_req, res) => {
       connectedAt: c.connectedAt,
     })),
   });
-});
+}));
 
-apiRouter.get("/connection/probe", async (_req, res) => {
+apiRouter.get("/connection/probe", can("admin"), async (_req, res) => {
   try {
     const connection = await getActiveConnection();
     if (!connection) {
@@ -76,7 +90,7 @@ apiRouter.get("/connection/probe", async (_req, res) => {
   }
 });
 
-apiRouter.get("/inventory/items", async (req, res) => {
+apiRouter.get("/inventory/items", can("admin"), async (req, res) => {
   try {
     const top = parsePositiveInt(req.query.top, 50);
     const skip = parsePositiveInt(req.query.skip, 0);
@@ -118,7 +132,7 @@ apiRouter.get("/inventory/items", async (req, res) => {
   }
 });
 
-apiRouter.get("/inventory/locations", async (_req, res) => {
+apiRouter.get("/inventory/locations", can("admin"), async (_req, res) => {
   try {
     const connection = await getActiveConnection();
     if (!connection) {
@@ -136,7 +150,7 @@ apiRouter.get("/inventory/locations", async (_req, res) => {
   }
 });
 
-apiRouter.get("/dashboard/summary", async (_req, res) => {
+apiRouter.get("/dashboard/summary", can("admin"), async (_req, res) => {
   try {
     const connection = await getActiveConnection();
     if (!connection) {

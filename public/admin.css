@@ -1,0 +1,176 @@
+/*
+ * The Users and Activity pages (1.20).
+ *
+ * Both are drawn from dashboard.css's own blocks (.page-head, .panel,
+ * .table-wrap, .btn, .badge, .form-row, .notice, .pager, .min-status,
+ * .isup-check, .kv, .sub-h), using its variables. Only what those pages need
+ * and dashboard.css has no rule for is here, so the two sheets can't disagree
+ * about a shared block. Loaded after dashboard.css.
+ */
+
+/* ---------- forms on both pages ---------- */
+
+/* dashboard.css styles a text box only inside the toolbar, the count form or
+   a date in a form row. These match the count form's boxes. */
+.admin-form input[type="text"],
+.admin-form input[type="email"],
+.admin-form select {
+  font: inherit;
+  padding: 0.5rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+}
+
+/* One height for every box in a row. A select is drawn a little taller than
+   a text box, and the row lines its boxes up along the bottom, so without
+   this the label over a select sits higher than its neighbours. */
+.admin-form input[type="text"],
+.admin-form input[type="email"],
+.admin-form input[type="date"],
+.admin-form select { height: 2.3rem; }
+
+.admin-form .name-input { width: 14rem; max-width: 100%; }
+.admin-form .email-input { width: 18rem; max-width: 100%; }
+.admin-form .password-input { width: 16rem; max-width: 100%; }
+
+/* A code is read out to someone across a counter, so its four digits are
+   set apart and unmistakable. */
+.admin-form .code-input {
+  width: 6.2rem;
+  font-weight: 600;
+  letter-spacing: 0.3em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The line under a form's boxes that says what the boxes are for. */
+.admin-note { margin: 0.6rem 0 0; max-width: 46rem; color: var(--muted); font-size: 0.74rem; line-height: 1.5; }
+
+/* The error line sits under the form it belongs to, not above the next block. */
+.admin-form .min-status { margin: 0.7rem 0 0; max-width: 46rem; }
+
+/* ---------- Users: the ticks ---------- */
+
+.grant-groups { display: flex; flex-wrap: wrap; gap: 0.8rem 2.2rem; margin-top: 0.9rem; }
+
+.grant-group {
+  display: grid;
+  gap: 0.3rem;
+  align-content: start;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.grant-group legend {
+  padding: 0;
+  margin-bottom: 0.35rem;
+  font-size: 0.62rem;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.grant-group .isup-check { color: var(--ink-deep); cursor: pointer; }
+.grant-hint { margin: 0.1rem 0 0; font-size: 0.68rem; }
+
+/* ---------- Users: the code, shown once ---------- */
+
+/* Green and at the top of the page: it is good news, and it is the one thing
+   on the page that has to be read before moving on. */
+.notice.code-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  flex-wrap: wrap;
+  border-color: rgba(47, 107, 79, 0.4);
+  border-left: 3px solid var(--ok);
+  background: var(--ok-bg);
+  color: var(--ink-deep);
+}
+
+.code-notice p { margin: 0; line-height: 1.6; }
+.code-notice:focus-visible { outline: 2px solid var(--ok); outline-offset: 2px; }
+
+/* The spacing also falls after the last digit; the margin takes it back so
+   the full stop sits against the code. */
+.code-shown {
+  margin-right: -0.14em;
+  font-family: var(--font-display);
+  font-size: 1.35rem;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  vertical-align: -0.08em;
+}
+
+/* ---------- Users: the list ---------- */
+
+/* Four buttons in one line would push the table off a laptop, and one per
+   line makes every row four buttons tall: wide enough for two or three, and
+   they wrap. */
+.user-actions { display: flex; flex-wrap: wrap; gap: 0.35rem; min-width: 13.5rem; }
+.user-actions .btn { white-space: nowrap; }
+/* A refusal is said under the buttons of the row it belongs to. */
+.user-actions + .min-status { margin: 0.45rem 0 0; }
+
+.user-fails { display: block; margin-top: 0.3rem; color: var(--fail); font-size: 0.68rem; line-height: 1.45; }
+.user-fails span { border-bottom: 1px dotted var(--fail); cursor: help; }
+/* Can open is the column the others squeeze first; below this its second
+   line breaks at every word. */
+.users-table td.user-can { min-width: 10rem; }
+.user-extras { display: block; margin-top: 0.2rem; color: var(--muted); font-size: 0.68rem; line-height: 1.45; }
+
+/* A deactivated login is still listed (its name stays taken, and its history
+   stays), but it reads as out of use. */
+tr.user-off > td { color: var(--muted); }
+
+/* The Edit or Reset form opens under its row, joined to it the way an
+   expanded Inventory row is. */
+tr.user-open > td { border-bottom: none; background: var(--brand-soft); }
+tr.user-panel-row > td { padding: 0; background: #fbf9f6; border-bottom: 2px solid var(--brand); }
+.user-panel { padding: 0.9rem 1rem 1rem; }
+.user-panel h3 { margin: 0; font-family: var(--font-display); font-size: 0.9rem; color: var(--ink-deep); }
+/* The form is as wide as the table, which on a narrow screen is wider than
+   the page: its sentences stay within what is on screen. */
+.user-panel .admin-note, .user-panel .min-status { max-width: 40rem; }
+
+/* ---------- Activity ---------- */
+
+.act-filters { margin: 0 0 1rem; }
+
+/* What happened is the column that should take the spare width. */
+.act-table td.act-what { min-width: 16rem; line-height: 1.5; }
+.act-item { display: block; margin-top: 0.15rem; font-size: 0.7rem; }
+.act-item a { color: var(--brand-deep); }
+
+.act-lines { margin-top: 0.3rem; }
+.act-lines summary { cursor: pointer; color: var(--brand-deep); font-size: 0.72rem; }
+.act-lines summary:hover { text-decoration: underline; }
+.act-lines ul { margin: 0.3rem 0 0; padding-left: 1.1rem; }
+.act-lines li + li { margin-top: 0.15rem; }
+
+tr.act-error-row > td { background: #fbf9f6; }
+tr.act-error-row .min-status { margin: 0; }
+.act-load-error { margin-top: 0.8rem; }
+
+/* The raw record, in the modal. Long values wrap rather than scroll sideways,
+   and a big before/after scrolls inside its own box. */
+.record-facts { max-width: 36rem; }
+
+.record-pre {
+  margin: 0;
+  padding: 0.6rem 0.7rem;
+  max-height: 18rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-deep);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

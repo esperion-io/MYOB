@@ -1,5 +1,8 @@
+import type { PoolClient } from "pg";
+import { actorName } from "../auth/actor.js";
 import { getPool } from "../db.js";
 import { ensureInsightsSchema } from "../sync/schema.js";
+import { inTransaction, logChange } from "./changeLog.js";
 import type { ItemComputed } from "./queries.js";
 
 /**
@@ -576,23 +579,78 @@ export async function setKitForm(params: {
   itemUid: string;
   form: KitForm;
   note?: string | null;
-  decidedBy?: string | null;
 }): Promise<void> {
   await ensureInsightsSchema();
-  await getPool().query(
-    `INSERT INTO platform_kit_policy (item_uid, form, note, decided_by, decided_at)
-     VALUES ($1, $2, $3, $4, NOW())
-     ON CONFLICT (item_uid) DO UPDATE
-       SET form = EXCLUDED.form, note = EXCLUDED.note,
-           decided_by = EXCLUDED.decided_by, decided_at = NOW()`,
-    [params.itemUid, params.form, params.note ?? null, params.decidedBy ?? null],
-  );
+  await inTransaction(getPool(), (client) => setKitFormOn(client, params));
   invalidateKitGraph();
 }
 
 /** Drop the override, so the item falls back to what its bills say. */
 export async function clearKitForm(itemUid: string): Promise<void> {
   await ensureInsightsSchema();
-  await getPool().query(`DELETE FROM platform_kit_policy WHERE item_uid = $1`, [itemUid]);
+  await inTransaction(getPool(), (client) => clearKitFormOn(client, itemUid));
   invalidateKitGraph();
+}
+
+/*
+ * The override is one of Allied's decisions and left no record until 1.20:
+ * setting it overwrote who had decided and when, and clearing it deleted the
+ * row. Each write now logs the row as it was and as it is
+ * (platform_change_log), on the same client, so the two commit together.
+ *
+ * The `...On(client, ...)` halves are the write and its log row; the functions
+ * above open the transaction and drop the cached graph once it has committed.
+ * They are separate so the tests can run a write against a recording client:
+ * `npm test` has no database.
+ */
+
+/** Allied's override for one item as stored, or null when its bills decide. */
+async function kitPolicyOf(
+  db: Pick<PoolClient, "query">,
+  itemUid: string,
+): Promise<Record<string, unknown> | null> {
+  const r = await db.query(
+    `SELECT item_uid, form, note, decided_by, decided_at
+     FROM platform_kit_policy WHERE item_uid = $1`,
+    [itemUid],
+  );
+  return (r.rows[0] as Record<string, unknown>) ?? null;
+}
+
+export async function setKitFormOn(
+  client: PoolClient,
+  params: { itemUid: string; form: KitForm; note?: string | null },
+): Promise<void> {
+  const before = await kitPolicyOf(client, params.itemUid);
+  // decided_by is whoever is signed in (1.20), never a name the browser sent.
+  await client.query(
+    `INSERT INTO platform_kit_policy (item_uid, form, note, decided_by, decided_at)
+     VALUES ($1, $2, $3, $4, NOW())
+     ON CONFLICT (item_uid) DO UPDATE
+       SET form = EXCLUDED.form, note = EXCLUDED.note,
+           decided_by = EXCLUDED.decided_by, decided_at = NOW()`,
+    [params.itemUid, params.form, params.note ?? null, actorName()],
+  );
+  await logChange(client, {
+    entity: "kit_form",
+    itemUid: params.itemUid,
+    action: "set_kit_form",
+    before,
+    after: await kitPolicyOf(client, params.itemUid),
+    detail: { form: params.form },
+  });
+}
+
+export async function clearKitFormOn(client: PoolClient, itemUid: string): Promise<void> {
+  const before = await kitPolicyOf(client, itemUid);
+  await client.query(`DELETE FROM platform_kit_policy WHERE item_uid = $1`, [itemUid]);
+  await logChange(client, {
+    entity: "kit_form",
+    itemUid,
+    action: "clear_kit_form",
+    before,
+    after: await kitPolicyOf(client, itemUid),
+    // No form of Allied's own any more: the purchase bills decide again.
+    detail: { form: null },
+  });
 }

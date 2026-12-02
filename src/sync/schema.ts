@@ -1093,8 +1093,10 @@ const DDL: string[] = [
    * Every change to an item's suppliers or its cart decisions, with the state
    * before and after. The backup above covers "put it back as it was before
    * the fix"; this covers "undo that one change", for every change made since.
-   * There is no user identity behind the shared dashboard key, so changed_by
-   * records the route rather than a person.
+   * Up to 1.19 there was no user identity behind the shared dashboard key, so
+   * changed_by on those rows reads "dashboard" (or the rollback script's own
+   * name). From 1.20 it is the name of the person signed in, and their id is
+   * in detail.userId (insights/changeLog.ts logChange).
    */
   `CREATE TABLE IF NOT EXISTS platform_change_log (
     id BIGSERIAL PRIMARY KEY,
@@ -1120,6 +1122,114 @@ const DDL: string[] = [
     preferred_supplier_uid TEXT NOT NULL,
     acked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+
+  /*
+   * ---- People and sign-ins (1.20) -----------------------------------------
+   *
+   * Until 1.20 one shared key opened everything and no change could be put to
+   * a person. Each person now has a login:
+   *
+   *   role      'admin' | 'staff' | 'warehouse'
+   *   name      shown everywhere, and what staff type to sign in
+   *   name_key  the name normalised (auth/signIn.ts nameKey); unique across
+   *             ALL logins, so a deactivated login keeps its name and no
+   *             second person can sign in, or be logged, under it
+   *   email     admins only, lower-cased; unique when set
+   *   secret_hash  of the 4-digit code (staff, warehouse) or the password
+   *             (admin); the code or password itself is never stored
+   *   grants    this person's own ticks over their role's template
+   *             (auth/permissions.ts)
+   *   failed_attempts, failed_log, locked_at
+   *             staff and warehouse: the wrong codes on the count, as
+   *             [{at, mark, address}], and the lock the fifth one sets, which
+   *             stays until an admin unlocks it
+   *   locked_until  admin: a 15-minute pause after five wrong passwords
+   *   bootstrap_mark  which server-setting password was last applied to the
+   *             support login, so a restart does not re-apply it
+   *
+   * Sign-in state lives here, not in memory, because the process does not
+   * last: every deploy, rollback and restart starts a new one, and two run
+   * side by side during a deploy.
+   *
+   * Additive only, and nothing in 1.19 reads either table, so a rollback
+   * runs against the same database. Neither is added to BACKUP_TABLES: that
+   * would mark every existing backup as missing a copy.
+   */
+  `CREATE TABLE IF NOT EXISTS platform_users (
+    id BIGSERIAL PRIMARY KEY,
+    role TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    email TEXT,
+    secret_hash TEXT NOT NULL,
+    must_change_secret BOOLEAN NOT NULL DEFAULT FALSE,
+    grants JSONB NOT NULL DEFAULT '{}'::jsonb,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    failed_log JSONB NOT NULL DEFAULT '[]'::jsonb,
+    locked_at TIMESTAMPTZ,
+    locked_until TIMESTAMPTZ,
+    last_sign_in_at TIMESTAMPTZ,
+    bootstrap_mark TEXT,
+    created_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_by TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS platform_users_name_key ON platform_users (name_key)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS platform_users_email ON platform_users (email) WHERE email IS NOT NULL`,
+
+  /*
+   * One row per sign-in. The browser holds a random cookie value; only its
+   * SHA-256 is kept here, so a copy of this table cannot be replayed as
+   * anyone's session.
+   *
+   * expires_at is the absolute end; idle_seconds (NULL for none) ends it
+   * sooner when nothing has used it. address is the reported address at
+   * sign-in, cleaned and cut to 100 characters; user_agent is cut to 200.
+   *
+   * The column is called token_hash on purpose: the local database refresh
+   * refuses to download production while any table but `connections` has a
+   * column with "token" in its name, so a refresh script that has not been
+   * taught about this table stops instead of copying live sessions to a
+   * development machine.
+   */
+  `CREATE TABLE IF NOT EXISTS platform_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    idle_seconds INTEGER,
+    ended_at TIMESTAMPTZ,
+    ended_reason TEXT,
+    address TEXT,
+    user_agent TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS platform_sessions_user ON platform_sessions (user_id)`,
+
+  /*
+   * Facts about the sign-in set-up itself, one row per key. The first is
+   * `secret_check`: a fingerprint of AUTH_SECRET (never the secret), written
+   * at the first boot and compared at every one after, so a server started
+   * with a different secret says so instead of coming up clean and finding
+   * every code and password wrong (auth/bootstrap.ts).
+   *
+   * Additive, read by nothing in 1.19, and not a backed-up table, like the
+   * two above.
+   */
+  `CREATE TABLE IF NOT EXISTS platform_auth_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+
+  /*
+   * Activity lists the change log newest first, across every item. The only
+   * index until now led with item_uid, which serves one item's history and
+   * nothing else.
+   */
+  `CREATE INDEX IF NOT EXISTS idx_change_log_changed_at ON platform_change_log (changed_at DESC, id DESC)`,
 ];
 
 let ready: Promise<void> | null = null;

@@ -19,74 +19,85 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
-/* ---------- access key ----------
+/* ---------- who may use this page (1.20) ----------
  *
- * The console talks to /auth and /api, which are now behind the same shared
- * key as the dashboard — they were open to the internet, including the logout
- * route that wipes the MYOB connection. The key is stored under the same name
- * the dashboard uses, so unlocking either one unlocks both.
+ * The console manages Allied's MYOB connection: connect, reconnect, and the
+ * Disconnect that severs it. Up to 1.19 it sat behind the same shared key as
+ * the dashboard and asked for it in a prompt. From 1.20 it is for admins who
+ * are signed in to the dashboard, and it has no sign-in of its own: anyone
+ * else is sent to the dashboard, which shows the sign-in screen or their own
+ * landing page.
+ *
+ * The server checks every request here against the session. This page only
+ * keeps from showing buttons the server would refuse.
  */
-const KEY_STORAGE = "afDashboardKey";
-let memoryKey = "";
 
-function accessKey() {
-  try {
-    return localStorage.getItem(KEY_STORAGE) || memoryKey;
-  } catch {
-    return memoryKey;
-  }
-}
-
-function saveKey(value) {
-  memoryKey = value;
-  try {
-    localStorage.setItem(KEY_STORAGE, value);
-  } catch {
-    // Private browsing or blocked storage: memoryKey keeps this tab working.
-  }
-}
-
-/** Append the key to a plain navigation, which cannot carry a header. */
-function withKey(url) {
-  const key = accessKey();
-  if (!key) return url;
-  return `${url}${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(key)}`;
-}
-
-function promptForKey(message) {
-  const entered = window.prompt(
-    message || "Dashboard access key required to manage the MYOB connection.",
-  );
-  if (entered && entered.trim()) {
-    saveKey(entered.trim());
-    return true;
-  }
-  return false;
-}
+/** Sent with the one write this page makes, so the server knows it came from here. */
+let csrfToken = "";
 
 async function fetchJson(url, options = {}) {
   const headers = { ...(options.headers || {}) };
-  const key = accessKey();
-  if (key) headers["x-dashboard-key"] = key;
+  const isWrite = (options.method || "GET").toUpperCase() !== "GET";
+  if (isWrite && csrfToken) headers["x-csrf-token"] = csrfToken;
   const res = await fetch(url, { ...options, headers });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401) {
-    // Ask once, then retry; a second 401 is a wrong key, not a missing one.
-    if (promptForKey()) return fetchJson(url, options);
-    throw new Error("Dashboard access key required.");
+  if (res.status === 401 && data.needsSignIn) {
+    // The session ended while this page was open: the dashboard is where to sign in.
+    location.replace("/dashboard");
+    throw new Error(data.error || "Please sign in.");
   }
+  // Any other 401 is not about the session. The MYOB routes answer 401 when
+  // no company file is connected, and that is shown as the message it carries.
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
 }
 
-// Unlock via /?key=XXXX, then strip it from the address bar so it is not left
-// visible or bookmarked. Mirrors the dashboard's behaviour.
-const urlKey = new URLSearchParams(location.search).get("key");
-if (urlKey && urlKey.trim()) {
-  saveKey(urlKey.trim());
-  history.replaceState({}, "", location.pathname);
+// Up to 1.19 this page could be unlocked by putting the access key in the
+// address, and a bookmark may still carry one. Nothing reads it any more: it
+// is taken out of the address so it isn't left on screen.
+const pageAddress = new URL(location.href);
+if (pageAddress.searchParams.has("key")) {
+  pageAddress.searchParams.delete("key");
+  history.replaceState({}, "", `${pageAddress.pathname}${pageAddress.search}`);
+}
+
+/*
+ * Connect and Reconnect go off to MYOB by way of /auth/login, which answers
+ * only an admin's session. This page can sit open long after that session
+ * has lapsed (it asks the server nothing by itself), and the link would then
+ * land on a bare line of JSON in the middle of reconnecting. So a click asks
+ * who is signed in first. No admin: the dashboard, which has the sign-in
+ * screen. No answer, or one that is about something else: say so and stay.
+ */
+let connecting = false;
+
+async function connectMyob() {
+  if (connecting) return;
+  connecting = true;
+  try {
+    let res;
+    let session;
+    try {
+      res = await fetch("/api/session");
+      session = await res.json().catch(() => ({}));
+    } catch {
+      metaStatus.textContent = "Can't reach the dashboard. Check the connection and try again.";
+      return;
+    }
+    if (res.status === 401 || (res.ok && (session.can?.admin !== true || session.mustChangePassword))) {
+      location.replace("/dashboard");
+      return;
+    }
+    if (!res.ok) {
+      metaStatus.textContent = session.error || `Request failed (${res.status})`;
+      return;
+    }
+    location.assign("/auth/login");
+  } finally {
+    connecting = false;
+  }
 }
 
 function renderActions(hasConnection) {
@@ -102,8 +113,12 @@ function renderActions(hasConnection) {
 
   const connect = document.createElement("a");
   connect.className = hasConnection ? "btn secondary" : "btn primary";
-  connect.href = withKey("/auth/login");
+  connect.href = "/auth/login";
   connect.textContent = hasConnection ? "Reconnect MYOB" : "Connect MYOB";
+  connect.addEventListener("click", (e) => {
+    e.preventDefault();
+    connectMyob();
+  });
   actions.appendChild(connect);
 
   if (hasConnection) {
@@ -112,8 +127,22 @@ function renderActions(hasConnection) {
     logout.type = "button";
     logout.textContent = "Disconnect";
     logout.addEventListener("click", async () => {
-      await fetchJson("/auth/logout", { method: "POST" });
-      location.reload();
+      // One click used to cut Allied's MYOB connection with no way back but
+      // reconnecting. Asked first now.
+      if (
+        !confirm(
+          "Disconnect MYOB?\n\nThe dashboard keeps the data it already has but stops updating until MYOB is connected again.",
+        )
+      )
+        return;
+      logout.disabled = true;
+      try {
+        await fetchJson("/auth/logout", { method: "POST" });
+        location.reload();
+      } catch (err) {
+        logout.disabled = false;
+        alert(err.message);
+      }
     });
     actions.appendChild(logout);
   }
@@ -266,7 +295,132 @@ if (new URLSearchParams(location.search).get("connected") === "1") {
   history.replaceState({}, "", "/");
 }
 
+/*
+ * Ask who is signed in before a button is drawn or anything is asked about
+ * MYOB. index.html ships with no buttons: Connect, Reconnect and Disconnect
+ * appear only once an admin's session has answered.
+ *
+ * Nobody signed in, or someone who is not an admin (or an admin who has yet to
+ * choose their password): off to the dashboard. Any other answer, such as no
+ * database behind the server, is shown as the message it carries and nothing
+ * is redirected, so the reason stays on screen.
+ *
+ * One case is sent to the dashboard without asking. When the dashboard signs
+ * someone out for idleness it leaves a note in this browser until the next
+ * sign-in (`afSignOutNote`). If the server could not be told, that person's
+ * session still answers for a minute or so, and asking here would open their
+ * console, Disconnect and all, for whoever is at the PC now, and count as
+ * them being back. The dashboard knows how to finish that sign-out.
+ */
+function signedOutForIdleness() {
+  try {
+    return localStorage.getItem("afSignOutNote") === "idle";
+  } catch {
+    // A browser that keeps nothing has no such note.
+    return false;
+  }
+}
+
+async function start() {
+  if (signedOutForIdleness()) {
+    location.replace("/dashboard");
+    return;
+  }
+  let res;
+  let session;
+  try {
+    res = await fetch("/api/session");
+    session = await res.json().catch(() => ({}));
+  } catch {
+    metaStatus.textContent = "Can't reach the dashboard. Check the connection and reload.";
+    return;
+  }
+  if (res.status === 401 || (res.ok && (session.can?.admin !== true || session.mustChangePassword))) {
+    location.replace("/dashboard");
+    return;
+  }
+  if (!res.ok) {
+    metaStatus.textContent = session.error || `Request failed (${res.status})`;
+    return;
+  }
+  csrfToken = session.csrf ?? "";
+  watchActivity();
+  await loadStatus();
+}
+
+/*
+ * Someone working here is at the PC, and the dashboard's idle clock has to
+ * hear it. That clock runs in the dashboard's tabs and is shared between them
+ * through `afLastInput`, the time anyone last touched one. This page used to
+ * write nothing there, so an admin busy in the console (or coming back from
+ * MYOB's own sign-in page) was signed out by a dashboard tab left open behind
+ * it, 15 minutes after last touching that tab.
+ *
+ * Kept to what dashboard.js does (noteActivity, startIdleWatch): the same
+ * key, the same events, a time in milliseconds, written at most every five
+ * seconds, with opening the page counted as the first. It starts only once
+ * an admin's session has answered, and stops the moment this page gives
+ * itself up (startAgain): a page that is not open for anyone speaks for
+ * nobody.
+ *
+ * That keeps a dashboard tab from signing the admin out, and the tab's status
+ * poll passes the news on to the server (pollSyncChip). This page asks the
+ * server nothing between clicks, so with no dashboard tab open the server
+ * still ends the session by its own clock.
+ */
+const ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
+let activityStoredAt = 0;
+
+function noteActivity() {
+  const now = Date.now();
+  if (now - activityStoredAt < 5000) return;
+  activityStoredAt = now;
+  try {
+    localStorage.setItem("afLastInput", String(now));
+  } catch {
+    // A browser that keeps nothing: the dashboard's tabs go by their own input.
+  }
+}
+
+function watchActivity() {
+  noteActivity();
+  for (const type of ACTIVITY_EVENTS) window.addEventListener(type, noteActivity, { capture: true, passive: true });
+}
+
+function stopWatchingActivity() {
+  for (const type of ACTIVITY_EVENTS) window.removeEventListener(type, noteActivity, { capture: true });
+}
+
+/*
+ * This page checks who is signed in once, when it loads. Two things can
+ * change that under it, and both start it again from nothing, with what it
+ * was showing (the MYOB user, the company file, the token) taken off the
+ * screen first, because the reload's answer may be slow:
+ *   - someone signed in or out in a dashboard tab on this browser (Switch
+ *     user, an idle sign-out, the next person signing in). The dashboard
+ *     tells every tab through `afSessionChange`, and this is one of them;
+ *   - a dashboard tab locked itself for idleness. It leaves its note
+ *     (`afSignOutNote`) before it has reached the server, and it may never
+ *     reach it, so this page goes on the note and does not wait for the rest;
+ *   - Back or Forward brought this page on screen exactly as the browser
+ *     kept it, from whenever that was.
+ * start() then sends anyone who is not a signed-in admin to the dashboard.
+ */
+function startAgain() {
+  stopWatchingActivity();
+  document.body.hidden = true;
+  location.reload();
+}
+
+window.addEventListener("storage", (e) => {
+  if (e.key === "afSessionChange" || (e.key === "afSignOutNote" && e.newValue === "idle")) startAgain();
+});
+
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) startAgain();
+});
+
 renderIdleGroups();
-loadStatus().catch((err) => {
+start().catch((err) => {
   metaStatus.textContent = err.message;
 });

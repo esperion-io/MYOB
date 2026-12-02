@@ -12,6 +12,7 @@ import {
   type GapFields,
 } from "./projection.js";
 import type { PoolClient } from "pg";
+import { actorName } from "../auth/actor.js";
 import { inTransaction, logChange, supplierMetaOf, supplierStateOf } from "./changeLog.js";
 import { ITEM_BILL_LINES_SQL, billLineCost, lastCostKey, latestLines } from "./lastCost.js";
 import {
@@ -2631,7 +2632,7 @@ export async function setItemSupplier(
 export async function setItemNoSupplier(
   itemUid: string,
   ruled: boolean,
-  opts: { reason?: string | null; setBy?: string | null } = {},
+  opts: { reason?: string | null } = {},
 ): Promise<void> {
   await ensureInsightsSchema();
   const pool = getPool();
@@ -2669,11 +2670,12 @@ export async function setItemNoSupplier(
       );
       // Ruling an item that is already ruled keeps the original reason and
       // date: they are Allied's record of when and why, not this click's.
+      // set_by is whoever is signed in (1.20), never a name the browser sent.
       await client.query(
         `INSERT INTO platform_item_no_supplier (item_uid, reason, set_by, set_at)
          VALUES ($1, $2, $3, NOW())
          ON CONFLICT (item_uid) DO NOTHING`,
-        [itemUid, opts.reason?.trim().slice(0, 500) || null, opts.setBy?.trim().slice(0, 100) || null],
+        [itemUid, opts.reason?.trim().slice(0, 500) || null, actorName()],
       );
     }
     await logChange(client, {
@@ -2837,6 +2839,54 @@ async function wouldCreateCycle(
   return result.rows.length > 0;
 }
 
+/*
+ * Writes that left no record until 1.20: Allied's own BOM rows, tags, and the
+ * bulk region apply further down.
+ *
+ * Each now has two halves. The `...On(client, ...)` half is the write and its
+ * platform_change_log row, on whatever client it is handed. The outer half
+ * opens the transaction, so the two commit together or not at all, and drops
+ * the caches only once they have. They are separate so the tests can run the
+ * first half against a recording client: `npm test` has no database.
+ */
+
+interface BomPair {
+  parentUid: string;
+  componentUid: string;
+}
+
+/** Allied's own rows for these parent and component pairs, as stored: what a BOM change logs on each side. */
+async function userBomRowsOf(
+  db: Pick<PoolClient, "query">,
+  pairs: BomPair[],
+): Promise<Record<string, unknown>[]> {
+  const r = await db.query(
+    `SELECT parent_uid, component_uid, qty_per
+     FROM platform_bom
+     WHERE source = 'user'
+       AND (parent_uid, component_uid) IN (
+         SELECT p, c FROM UNNEST($1::text[], $2::text[]) AS pair(p, c)
+       )
+     ORDER BY parent_uid, component_uid`,
+    [pairs.map((p) => p.parentUid), pairs.map((p) => p.componentUid)],
+  );
+  return r.rows as Record<string, unknown>[];
+}
+
+const upsertUserBom = (
+  db: Pick<PoolClient, "query">,
+  parentUid: string,
+  componentUid: string,
+  qtyPer: number,
+) =>
+  db.query(
+    `INSERT INTO platform_bom (parent_uid, component_uid, source, qty_per, confidence, updated_at)
+     VALUES ($1, $2, 'user', $3, 1.0, NOW())
+     ON CONFLICT (parent_uid, component_uid, source)
+     DO UPDATE SET qty_per = EXCLUDED.qty_per, updated_at = NOW()`,
+    [parentUid, componentUid, qtyPer],
+  );
+
 export async function addUserBom(
   parentUid: string,
   componentUid: string,
@@ -2854,14 +2904,29 @@ export async function addUserBom(
     throw new Error("Both items must exist in the synced item list.");
   if (await wouldCreateCycle(parentUid, componentUid))
     throw new Error("That relationship would create a loop (the component already contains the parent).");
-  await pool.query(
-    `INSERT INTO platform_bom (parent_uid, component_uid, source, qty_per, confidence, updated_at)
-     VALUES ($1, $2, 'user', $3, 1.0, NOW())
-     ON CONFLICT (parent_uid, component_uid, source)
-     DO UPDATE SET qty_per = EXCLUDED.qty_per, updated_at = NOW()`,
-    [parentUid, componentUid, qtyPer],
-  );
+  await inTransaction(pool, (client) => addUserBomOn(client, parentUid, componentUid, qtyPer));
   invalidateItemsCache();
+}
+
+/** Add or update one of Allied's own BOM rows, logged against the parent. */
+export async function addUserBomOn(
+  client: PoolClient,
+  parentUid: string,
+  componentUid: string,
+  qtyPer: number,
+): Promise<void> {
+  const pair = [{ parentUid, componentUid }];
+  const before = await userBomRowsOf(client, pair);
+  await upsertUserBom(client, parentUid, componentUid, qtyPer);
+  const after = await userBomRowsOf(client, pair);
+  await logChange(client, {
+    entity: "bom",
+    itemUid: parentUid,
+    action: "add_bom",
+    before: before[0] ?? null,
+    after: after[0] ?? null,
+    detail: { componentUid },
+  });
 }
 
 export async function removeUserBom(
@@ -2869,11 +2934,31 @@ export async function removeUserBom(
   componentUid: string,
 ): Promise<void> {
   await ensureInsightsSchema();
-  await getPool().query(
+  await inTransaction(getPool(), (client) => removeUserBomOn(client, parentUid, componentUid));
+  invalidateItemsCache();
+}
+
+/** Remove one of Allied's own BOM rows, logged against the parent. A derived row is never touched. */
+export async function removeUserBomOn(
+  client: PoolClient,
+  parentUid: string,
+  componentUid: string,
+): Promise<void> {
+  const pair = [{ parentUid, componentUid }];
+  const before = await userBomRowsOf(client, pair);
+  await client.query(
     `DELETE FROM platform_bom WHERE parent_uid = $1 AND component_uid = $2 AND source = 'user'`,
     [parentUid, componentUid],
   );
-  invalidateItemsCache();
+  const after = await userBomRowsOf(client, pair);
+  await logChange(client, {
+    entity: "bom",
+    itemUid: parentUid,
+    action: "remove_bom",
+    before: before[0] ?? null,
+    after: after[0] ?? null,
+    detail: { componentUid },
+  });
 }
 
 // ---- Bulk BOM import (user rows only; preview before commit) ----
@@ -3035,28 +3120,14 @@ export async function bomImport(
 
   const okRows = results.filter((r) => r.status === "ok");
   let applied = 0;
+  // A preview writes nothing, so it logs nothing: only a commit reaches the transaction.
   if (commit && okRows.length) {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
-      for (const res of okRows) {
-        const r = resolved[res.idx]!;
-        await client.query(
-          `INSERT INTO platform_bom (parent_uid, component_uid, source, qty_per, confidence, updated_at)
-           VALUES ($1, $2, 'user', $3, 1.0, NOW())
-           ON CONFLICT (parent_uid, component_uid, source)
-           DO UPDATE SET qty_per = EXCLUDED.qty_per, updated_at = NOW()`,
-          [r.parentUid, r.componentUid, res.qtyPer],
-        );
-        applied++;
-      }
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
+    applied = await inTransaction(pool, (client) =>
+      importUserBomOn(
+        client,
+        okRows.map((res) => ({ ...resolved[res.idx]!, qtyPer: res.qtyPer })),
+      ),
+    );
     invalidateItemsCache();
   }
 
@@ -3067,6 +3138,29 @@ export async function bomImport(
     errorCount: results.length - okRows.length,
     rows: results,
   };
+}
+
+/**
+ * Write an import's validated rows and log them as one change: the import is
+ * one decision, and it lands whole or not at all. Returns how many were written.
+ */
+export async function importUserBomOn(
+  client: PoolClient,
+  rows: (BomPair & { qtyPer: number })[],
+): Promise<number> {
+  const before = await userBomRowsOf(client, rows);
+  for (const r of rows) await upsertUserBom(client, r.parentUid, r.componentUid, r.qtyPer);
+  await logChange(client, {
+    entity: "bom",
+    itemUid: null,
+    action: "import_bom",
+    before,
+    after: await userBomRowsOf(client, rows),
+    // No single item, so the parents are listed: detail.items is where
+    // supplier-rollback.mjs `log --item` looks for a row that covers several.
+    detail: { rows: rows.length, items: [...new Set(rows.map((r) => r.parentUid))] },
+  });
+  return rows.length;
 }
 
 /**
@@ -3160,31 +3254,92 @@ export async function facetValues(): Promise<{
   };
 }
 
+/** A tag as it is stored: trimmed, and any run of whitespace as one space. */
+const cleanTag = (raw: string): string => raw.trim().replace(/\s+/g, " ");
+
+/**
+ * Why a tag would be refused, or null when it is fine.
+ *
+ * The last rule is new in 1.20. Tags go out in the inventory export, and a
+ * spreadsheet runs a cell that starts with =, +, - or @ as a formula. Until
+ * now only people holding the shared key could add a tag; from 1.20 a staff
+ * login can be given the tick, and it is an admin who opens the export. A
+ * leading tab or line break, the other two ways into a formula, cannot get
+ * this far: cleanTag has already trimmed them off.
+ */
+export function tagProblem(raw: string): string | null {
+  const tag = cleanTag(raw);
+  if (!tag) return "Tag cannot be empty.";
+  if (tag.length > 60) return "Tag must be 60 characters or fewer.";
+  if (/^[=+\-@]/.test(tag)) return "A tag can't start with =, +, - or @.";
+  return null;
+}
+
+/** One item's tags as stored, in a fixed order: what a tag change logs on each side. */
+async function itemTagsOf(db: Pick<PoolClient, "query">, itemUid: string): Promise<string[]> {
+  const r = await db.query(
+    `SELECT tag FROM platform_item_tags WHERE item_uid = $1 ORDER BY tag_key`,
+    [itemUid],
+  );
+  return r.rows.map((x) => x.tag as string);
+}
+
 /** Add a tag to an item. Case-insensitive, so one tag cannot become two. */
 export async function addItemTag(params: {
   itemUid: string;
   tag: string;
-  createdBy?: string | null;
 }): Promise<{ tag: string }> {
+  // Checked here as well as in the route, and before the database is touched,
+  // so no caller can store a tag the rule refuses.
+  const problem = tagProblem(params.tag);
+  if (problem) throw new Error(problem);
   await ensureInsightsSchema();
-  const tag = params.tag.trim().replace(/\s+/g, " ");
-  if (!tag) throw new Error("Tag cannot be empty.");
-  if (tag.length > 60) throw new Error("Tag must be 60 characters or fewer.");
-  await getPool().query(
+  const tag = cleanTag(params.tag);
+  await inTransaction(getPool(), (client) => addItemTagOn(client, params.itemUid, tag));
+  return { tag };
+}
+
+/** Store one tag (already cleaned and checked) and log the item's tags before and after. */
+export async function addItemTagOn(client: PoolClient, itemUid: string, tag: string): Promise<void> {
+  const before = await itemTagsOf(client, itemUid);
+  // created_by is whoever is signed in (1.20), and stays the person who first
+  // added the tag: adding it again only changes how it is written.
+  await client.query(
     `INSERT INTO platform_item_tags (item_uid, tag_key, tag, created_by)
      VALUES ($1, LOWER($2), $2, $3)
      ON CONFLICT (item_uid, tag_key) DO UPDATE SET tag = EXCLUDED.tag`,
-    [params.itemUid, tag, params.createdBy ?? null],
+    [itemUid, tag, actorName()],
   );
-  return { tag };
+  await logChange(client, {
+    entity: "item_tag",
+    itemUid,
+    action: "add_tag",
+    before,
+    after: await itemTagsOf(client, itemUid),
+    detail: { tag },
+  });
 }
 
 export async function removeItemTag(itemUid: string, tag: string): Promise<void> {
   await ensureInsightsSchema();
-  await getPool().query(
+  await inTransaction(getPool(), (client) => removeItemTagOn(client, itemUid, tag));
+}
+
+/** Take one tag off an item and log the item's tags before and after. */
+export async function removeItemTagOn(client: PoolClient, itemUid: string, tag: string): Promise<void> {
+  const before = await itemTagsOf(client, itemUid);
+  await client.query(
     `DELETE FROM platform_item_tags WHERE item_uid = $1 AND tag_key = LOWER($2)`,
     [itemUid, tag],
   );
+  await logChange(client, {
+    entity: "item_tag",
+    itemUid,
+    action: "remove_tag",
+    before,
+    after: await itemTagsOf(client, itemUid),
+    detail: { tag },
+  });
 }
 
 /* ---- Seeding multi-supplier tagging from real purchase history ---- */
@@ -3506,6 +3661,41 @@ export async function applySupplierRegions(): Promise<{
     };
   }
 
+  const assigned = await inTransaction(pool, (client) => applySupplierRegionsOn(client, confident));
+  invalidateItemsCache();
+  return {
+    assigned,
+    skippedConflict: suggestions.filter((s) => s.conflict).length,
+    skippedNoSignal: suggestions.filter((s) => !s.region && !s.conflict).length,
+    skippedExisting: confident.length - assigned,
+  };
+}
+
+/** These suppliers' platform rows as stored, the columns supplierMetaOf logs. A supplier with no row is absent. */
+async function supplierMetaRowsOf(
+  db: Pick<PoolClient, "query">,
+  supplierUids: string[],
+): Promise<Record<string, unknown>[]> {
+  const r = await db.query(
+    `SELECT supplier_uid, region, lead_time_days, notes, updated_at
+     FROM platform_supplier_meta WHERE supplier_uid = ANY($1) ORDER BY supplier_uid`,
+    [supplierUids],
+  );
+  return r.rows as Record<string, unknown>[];
+}
+
+/**
+ * Store the confident regions and log the rows that changed, as one change.
+ * Returns the statement's row count, which is what applySupplierRegions has
+ * always reported as "assigned".
+ */
+export async function applySupplierRegionsOn(
+  client: PoolClient,
+  confident: Pick<RegionSuggestion, "supplierUid" | "region">[],
+): Promise<number> {
+  const uids = confident.map((s) => s.supplierUid);
+  const before = await supplierMetaRowsOf(client, uids);
+
   const values: unknown[] = [];
   const tuples = confident
     .map((s, i) => {
@@ -3514,7 +3704,7 @@ export async function applySupplierRegions(): Promise<{
       return `($${b + 1},$${b + 2},NOW())`;
     })
     .join(",");
-  const res = await pool.query(
+  const res = await client.query(
     `INSERT INTO platform_supplier_meta (supplier_uid, region, updated_at)
      VALUES ${tuples}
      ON CONFLICT (supplier_uid) DO UPDATE SET
@@ -3523,13 +3713,25 @@ export async function applySupplierRegions(): Promise<{
                          ELSE platform_supplier_meta.updated_at END`,
     values,
   );
-  invalidateItemsCache();
-  return {
-    assigned: res.rowCount ?? 0,
-    skippedConflict: suggestions.filter((s) => s.conflict).length,
-    skippedNoSignal: suggestions.filter((s) => !s.region && !s.conflict).length,
-    skippedExisting: confident.length - (res.rowCount ?? 0),
-  };
+
+  // Only the suppliers whose region this set are logged: one that already had
+  // a region kept it, and listing it would read as a change that never happened.
+  const regionWas = new Map(before.map((r) => [r.supplier_uid, r.region]));
+  const after = (await supplierMetaRowsOf(client, uids)).filter(
+    (r) => regionWas.get(r.supplier_uid) !== r.region,
+  );
+  const changed = new Set(after.map((r) => r.supplier_uid));
+  await logChange(client, {
+    entity: "supplier_meta",
+    itemUid: null,
+    action: "apply_regions",
+    before: before.filter((r) => changed.has(r.supplier_uid)),
+    after,
+    // About suppliers, not items: an empty list keeps the row out of every
+    // item's history in supplier-rollback.mjs `log --item`.
+    detail: { suppliers: after.length, items: [] },
+  });
+  return res.rowCount ?? 0;
 }
 
 /** How a minimum was set, in the words the review page uses. */

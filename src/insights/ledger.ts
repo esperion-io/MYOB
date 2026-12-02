@@ -1,5 +1,7 @@
 import type pg from "pg";
+import { actorName } from "../auth/actor.js";
 import { BUSINESS_TODAY_SQL, businessToday } from "./businessDate.js";
+import { inTransaction, logChange } from "./changeLog.js";
 import { getPool } from "../db.js";
 import { ensureInsightsSchema } from "../sync/schema.js";
 import {
@@ -133,19 +135,64 @@ export async function stocktakeCandidates(options?: {
     }));
 }
 
+/*
+ * Counts and stocktake decisions left no record until 1.20: a count typed over
+ * an earlier one replaced it, and a changed decision overwrote who had made
+ * the first. Each of these writes now logs what was stored before and after
+ * (platform_change_log), on the same client as the write.
+ *
+ * The `...On(client, ...)` halves are the write and its log row; the functions
+ * that call them open the transaction, so the two commit together or not at
+ * all. They are separate so the tests can run a write against a recording
+ * client: `npm test` has no database.
+ */
+
 /**
  * Record Allied's decision on one candidate, then rebuild the counts it implies.
  * Rejecting a previously-confirmed adjustment removes its anchors again.
+ *
+ * One transaction (1.20). The decision, the count rows it removes and the ones
+ * it adds were three separate statements on the pool, so a failure between
+ * them could leave a confirmed stocktake with no anchors, or anchors under a
+ * decision that had been reversed.
  */
 export async function confirmStocktake(params: {
   adjustmentUid: string;
   isStocktake: boolean;
-  confirmedBy?: string | null;
   note?: string | null;
 }): Promise<{ countsWritten: number }> {
   await ensureInsightsSchema();
-  const pool = getPool();
-  await pool.query(
+  return inTransaction(getPool(), (client) => confirmStocktakeOn(client, params));
+}
+
+/** Allied's decision on one adjustment and how many count rows hang off it: what a decision logs on each side. */
+async function stocktakeStateOf(
+  db: Pick<pg.PoolClient, "query">,
+  adjustmentUid: string,
+): Promise<{ confirmation: Record<string, unknown> | null; counts: number }> {
+  const decision = await db.query(
+    `SELECT adjustment_uid, is_stocktake, confirmed_by, confirmed_at, note
+     FROM platform_stocktake_confirmation WHERE adjustment_uid = $1`,
+    [adjustmentUid],
+  );
+  const counts = await db.query(
+    `SELECT COUNT(*)::int AS n FROM platform_stock_count
+     WHERE source = 'myob_adjustment' AND source_ref = $1`,
+    [adjustmentUid],
+  );
+  return {
+    confirmation: (decision.rows[0] as Record<string, unknown>) ?? null,
+    counts: counts.rows[0].n as number,
+  };
+}
+
+export async function confirmStocktakeOn(
+  client: pg.PoolClient,
+  params: { adjustmentUid: string; isStocktake: boolean; note?: string | null },
+): Promise<{ countsWritten: number }> {
+  const before = await stocktakeStateOf(client, params.adjustmentUid);
+  // confirmed_by is whoever is signed in (1.20), never a name the browser sent.
+  await client.query(
     `INSERT INTO platform_stocktake_confirmation
        (adjustment_uid, is_stocktake, confirmed_by, note, confirmed_at)
      VALUES ($1, $2, $3, $4, NOW())
@@ -154,9 +201,23 @@ export async function confirmStocktake(params: {
        confirmed_by = EXCLUDED.confirmed_by,
        note = EXCLUDED.note,
        confirmed_at = NOW()`,
-    [params.adjustmentUid, params.isStocktake, params.confirmedBy ?? null, params.note ?? null],
+    [params.adjustmentUid, params.isStocktake, actorName(), params.note ?? null],
   );
-  return { countsWritten: await rebuildCountsFromConfirmed(params.adjustmentUid) };
+  // On the same client: the rebuild reads the decision just written, which no
+  // other connection can see until this transaction commits.
+  const countsWritten = await rebuildCountsFromConfirmed(client, params.adjustmentUid);
+  await logChange(client, {
+    entity: "stocktake",
+    itemUid: null,
+    action: "confirm_stocktake",
+    before,
+    after: await stocktakeStateOf(client, params.adjustmentUid),
+    // One decision can move the anchors of every item on the adjustment, so
+    // the row is filed under none: an empty list keeps it out of each item's
+    // history in supplier-rollback.mjs `log --item`.
+    detail: { adjustmentUid: params.adjustmentUid, isStocktake: params.isStocktake, items: [] },
+  });
+  return { countsWritten };
 }
 
 /**
@@ -173,16 +234,18 @@ export async function confirmStocktake(params: {
  *
  * Only rows sourced from MYOB adjustments are rebuilt — manual and CSV counts
  * are Allied's own input and are never touched here.
+ *
+ * Runs on the caller's client (1.20), inside the transaction that recorded the
+ * decision it rebuilds from.
  */
 export async function rebuildCountsFromConfirmed(
+  db: Pick<pg.PoolClient, "query">,
   adjustmentUid?: string,
 ): Promise<number> {
-  await ensureInsightsSchema();
-  const pool = getPool();
   const scope = adjustmentUid ? `AND a.uid = $1` : "";
   const args = adjustmentUid ? [adjustmentUid] : [];
 
-  await pool.query(
+  await db.query(
     `DELETE FROM platform_stock_count sc
      WHERE sc.source = 'myob_adjustment'
        AND ($1::text IS NULL OR sc.source_ref = $1)
@@ -193,7 +256,7 @@ export async function rebuildCountsFromConfirmed(
     [adjustmentUid ?? null],
   );
 
-  const result = await pool.query(
+  const result = await db.query(
     `INSERT INTO platform_stock_count
        (item_uid, count_date, counted_qty, drift_qty, source, source_ref, entered_by, note)
      SELECT l.item_uid,
@@ -873,6 +936,21 @@ export async function snapshotPositions(params?: {
   return { asAt, rows, rewritten: stillOpen };
 }
 
+/**
+ * How many positions are stored for one date. A snapshot taken by hand (POST
+ * /snapshots) logs this on each side of the write. snapshotPositions itself
+ * logs nothing: the sync takes the same snapshot after every run, and no
+ * person made those.
+ */
+export async function snapshotRows(asAt: string): Promise<number> {
+  await ensureInsightsSchema();
+  const r = await getPool().query(
+    `SELECT COUNT(*)::int AS n FROM platform_daily_position WHERE as_at_date = $1::date`,
+    [asAt],
+  );
+  return r.rows[0].n as number;
+}
+
 /** Dates for which a stored snapshot exists, newest first. */
 export async function snapshotDates(): Promise<
   { asAt: string; items: number; stockValue: number }[]
@@ -907,17 +985,78 @@ export async function recordManualCount(params: {
   itemUid: string;
   countDate: string;
   countedQty: number;
-  enteredBy?: string | null;
   note?: string | null;
-  source?: "manual" | "csv_import";
-  /** Join a caller's transaction, so a bulk import commits as one unit. */
-  client?: { query: pg.Pool["query"] };
 }): Promise<{ itemUid: string; countDate: string; countedQty: number; drift: number | null }> {
   await ensureInsightsSchema();
-  const pool = params.client ?? getPool();
+  return inTransaction(getPool(), (client) => recordManualCountOn(client, params));
+}
+
+/** One typed count and its log row, on one client. */
+export async function recordManualCountOn(
+  client: pg.PoolClient,
+  params: { itemUid: string; countDate: string; countedQty: number; note?: string | null },
+): Promise<{ itemUid: string; countDate: string; countedQty: number; drift: number | null }> {
+  const written = await writeCount(client, { ...params, source: "manual" });
+  await logChange(client, {
+    entity: "stock_count",
+    itemUid: params.itemUid,
+    action: "record_count",
+    before: written.before,
+    after: written.after,
+    detail: { countDate: params.countDate },
+  });
+  return {
+    itemUid: params.itemUid,
+    countDate: params.countDate,
+    countedQty: params.countedQty,
+    drift: written.drift,
+  };
+}
+
+/**
+ * The count stored for one item on one date with no source document, which is
+ * the row a typed or imported count writes; null when there is none yet. The
+ * date is read back as text, so the log holds the calendar day as typed
+ * whatever zone the server runs in.
+ */
+async function countRowOf(
+  db: Pick<pg.PoolClient, "query">,
+  itemUid: string,
+  countDate: string,
+): Promise<Record<string, unknown> | null> {
+  const r = await db.query(
+    `SELECT id, item_uid, count_date::text AS count_date, counted_qty, drift_qty,
+            source, source_ref, entered_by, note
+     FROM platform_stock_count
+     WHERE item_uid = $1 AND count_date = $2::date AND COALESCE(source_ref, '') = ''`,
+    [itemUid, countDate],
+  );
+  return (r.rows[0] as Record<string, unknown>) ?? null;
+}
+
+/**
+ * Write one count on the caller's client, and hand back the stored row on each
+ * side for the caller to log: one log row for a typed count, one for a whole
+ * pasted sheet.
+ */
+async function writeCount(
+  db: Pick<pg.PoolClient, "query">,
+  params: {
+    itemUid: string;
+    countDate: string;
+    countedQty: number;
+    note?: string | null;
+    source: "manual" | "csv_import";
+  },
+): Promise<{
+  drift: number | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+}> {
+  const rowBefore = await countRowOf(db, params.itemUid, params.countDate);
 
   // What we believed on that date, before the count lands.
-  const before = await pool.query(
+  const before = await db.query(
     `SELECT on_hand FROM (
        SELECT (sc.counted_qty + COALESCE((
          SELECT SUM(m.qty) FROM stock_movements m
@@ -934,7 +1073,8 @@ export async function recordManualCount(params: {
   const expected = before.rows[0]?.on_hand == null ? null : Number(before.rows[0].on_hand);
   const drift = expected == null ? null : params.countedQty - expected;
 
-  await pool.query(
+  // entered_by is whoever is signed in (1.20), never a name the browser sent.
+  await db.query(
     `INSERT INTO platform_stock_count
        (item_uid, count_date, counted_qty, drift_qty, source, source_ref, entered_by, note)
      VALUES ($1, $2::date, $3, $4, $5, NULL, $6, $7)
@@ -946,14 +1086,13 @@ export async function recordManualCount(params: {
        updated_at = NOW()`,
     [
       params.itemUid, params.countDate, params.countedQty, drift,
-      params.source ?? "manual", params.enteredBy ?? null, params.note ?? null,
+      params.source, actorName(), params.note ?? null,
     ],
   );
   return {
-    itemUid: params.itemUid,
-    countDate: params.countDate,
-    countedQty: params.countedQty,
     drift,
+    before: rowBefore,
+    after: await countRowOf(db, params.itemUid, params.countDate),
   };
 }
 
@@ -965,7 +1104,6 @@ export async function recordManualCount(params: {
 export async function importCounts(params: {
   rows: { itemNumber: string; countedQty: number; countDate?: string }[];
   countDate: string;
-  enteredBy?: string | null;
   dryRun?: boolean;
 }): Promise<{
   accepted: { itemNumber: string; countedQty: number; countDate: string; drift: number | null }[];
@@ -1001,7 +1139,9 @@ export async function importCounts(params: {
     }
   }
 
-  if (params.dryRun) return { accepted, rejected, written: 0 };
+  // A dry run writes nothing, and nor does a sheet with every row rejected:
+  // neither reaches the transaction, so neither is logged.
+  if (params.dryRun || !accepted.length) return { accepted, rejected, written: 0 };
 
   /*
    * All of it or none of it.
@@ -1012,31 +1152,54 @@ export async function importCounts(params: {
    * the ledger and half of it not. A half-applied stocktake is worse than a
    * rejected one, because nothing on screen says which half landed.
    */
-  const client = await pool.connect();
-  let written = 0;
-  try {
-    await client.query("BEGIN");
-    for (const a of accepted) {
-      const res = await recordManualCount({
+  const drifts = await inTransaction(pool, (client) =>
+    importCountsOn(
+      client,
+      params.countDate,
+      accepted.map((a) => ({
         itemUid: byNumber.get(a.itemNumber)!,
         countDate: a.countDate,
         countedQty: a.countedQty,
-        enteredBy: params.enteredBy,
-        source: "csv_import",
-        note: "Bulk count import",
-        client,
-      });
-      a.drift = res.drift;
-      written += 1;
-    }
-    await client.query("COMMIT");
-  } catch (err) {
-    await client.query("ROLLBACK");
-    throw err;
-  } finally {
-    client.release();
+      })),
+    ),
+  );
+  accepted.forEach((a, i) => {
+    a.drift = drifts[i];
+  });
+  return { accepted, rejected, written: drifts.length };
+}
+
+/**
+ * A pasted sheet's accepted rows and their one log row, on one client: the
+ * import is one action, so it is one entry. Returns each row's drift, in the
+ * order the rows were given.
+ */
+export async function importCountsOn(
+  client: pg.PoolClient,
+  countDate: string,
+  rows: { itemUid: string; countDate: string; countedQty: number }[],
+): Promise<(number | null)[]> {
+  const before: Record<string, unknown>[] = [];
+  const after: Record<string, unknown>[] = [];
+  const drifts: (number | null)[] = [];
+  for (const row of rows) {
+    const written = await writeCount(client, { ...row, source: "csv_import", note: "Bulk count import" });
+    if (written.before) before.push(written.before);
+    if (written.after) after.push(written.after);
+    drifts.push(written.drift);
   }
-  return { accepted, rejected, written };
+  await logChange(client, {
+    entity: "stock_count",
+    itemUid: null,
+    action: "import_counts",
+    before,
+    after,
+    // countDate is the sheet's; a row that carried its own says so in `after`.
+    // The items are listed because the row covers several: detail.items is
+    // where supplier-rollback.mjs `log --item` looks.
+    detail: { countDate, written: rows.length, items: [...new Set(rows.map((r) => r.itemUid))] },
+  });
+  return drifts;
 }
 
 

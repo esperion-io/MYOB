@@ -1,9 +1,11 @@
 import { businessToday } from "../insights/businessDate.js";
 import { Router } from "express";
-import { dashboardGuard } from "./guard.js";
+import { actorName, runOutsideActor } from "../auth/actor.js";
+import { can, principalOf, protect, type Principal } from "../auth/middleware.js";
 import type { NextFunction, Request, Response } from "express";
 import { config, onRender } from "../config.js";
-import { hasDatabaseUrl } from "../db.js";
+import { getPool, hasDatabaseUrl } from "../db.js";
+import { logChange } from "../insights/changeLog.js";
 import { MYOB_OFF_HERE } from "../localGuard.js";
 import { release, staleWriteError } from "../release.js";
 import type { CartState } from "../insights/cart.js";
@@ -46,6 +48,7 @@ import {
   addItemTag,
   facetValues,
   removeItemTag,
+  tagProblem,
   applySupplierSuggestions,
   suggestSuppliersFromHistory,
   applySupplierRegions,
@@ -81,15 +84,11 @@ import {
   recordManualCount,
   snapshotDates,
   snapshotPositions,
+  snapshotRows,
   stocktakeCandidates,
 } from "../insights/ledger.js";
 
 export const insightsRouter = Router();
-
-// The shared-key guard now lives in guard.ts, because it protects /api and
-// /auth as well as this router. Re-exported so existing importers still work.
-export { dashboardGuard };
-
 
 /**
  * The two P3 controls, read from the query string.
@@ -148,13 +147,63 @@ function send500(res: Response, err: unknown): void {
   res.status(500).json({ error: message });
 }
 
-insightsRouter.use(dashboardGuard);
+/**
+ * The sync status cut down to what the page's status chip reads (1.20), for a
+ * login without admin.
+ *
+ * Every open tab polls /sync/status once a minute, so every login must be
+ * able to call it. But the whole status is Data & Sync, which is for admins:
+ * the row count of each mirrored table, the last ten runs with what each one
+ * fetched, and the raw text of any error (a MYOB or database error can quote
+ * what it stopped on). The chip uses none of that. It reads whether a sync is
+ * running, when each kind of record was last synced, and from the newest run
+ * that succeeded the items whose On order reads below MYOB's, or that the
+ * check failed (pollSyncChip in public/dashboard.js). That is all this
+ * returns, built field by field so nothing else can ride along: a failed
+ * check is the one word "failed", never its text.
+ */
+export function chipStatus(status: Record<string, unknown>): Record<string, unknown> {
+  const rows = (v: unknown): Record<string, unknown>[] =>
+    Array.isArray(v) ? v.filter((r): r is Record<string, unknown> => r !== null && typeof r === "object") : [];
+  const last = rows(status.recentRuns).find((r) => r.status === "success");
+  // A run from before the check existed has neither field: nothing to report, as the chip reads it.
+  const stats = rows([last?.stats])[0] ?? {};
+  const below = stats.on_order_below_myob;
+  return {
+    running: Boolean(status.running),
+    entities: rows(status.entities).map((e) => ({ entity: e.entity, last_synced_at: e.last_synced_at ?? null })),
+    recentRuns: last
+      ? [
+          {
+            id: last.id,
+            status: last.status,
+            stats: {
+              on_order_below_myob: Array.isArray(below) ? below.filter((n) => typeof n === "string") : [],
+              on_order_below_myob_error: stats.on_order_below_myob_error == null ? null : "failed",
+            },
+          },
+        ]
+      : [],
+  };
+}
+
+/**
+ * The status as this caller may see it. An admin, and Esperion's release
+ * tooling, get the whole of it, the very object getSyncStatus() returned, so
+ * what they are sent is what was sent before 1.20. Anyone else gets the chip's
+ * fields only.
+ */
+export function statusFor(who: Principal | undefined, status: Record<string, unknown>): Record<string, unknown> {
+  const whole = who?.kind === "tooling" || (who?.kind === "user" && who.can.admin === true);
+  return whole ? status : chipStatus(status);
+}
 
 /*
  * Refuse a write from a tab running different JS than this server (1.0).
  *
- * Mounted after the key check, so an unauthenticated caller still gets 401 and
- * learns nothing about versions. Only writes that carry `x-ui-version` are
+ * Runs after the sign-in check (index.ts mounts that on all of /api, ahead
+ * of this router), so an unauthenticated caller still gets 401 and learns
+ * nothing about versions. Only writes that carry `x-ui-version` are
  * checked; see staleWriteError for why a write without it passes. The reply
  * also carries `release`, so a tab that has not polled yet raises its reload
  * banner from the refusal itself instead of up to a minute later.
@@ -168,9 +217,27 @@ insightsRouter.use((req, res, next) => {
   res.status(409).json({ error, release });
 });
 
+/*
+ * The checks that hold for every route here (1.20, auth/middleware.ts): the
+ * tooling key only reads, and a signed-in person's write must carry their
+ * session's token. After the stale-tab check, so a refused request is told
+ * 401, then 409, then 403, in that order. What each route needs beyond being
+ * signed in is the can(...) on the route itself.
+ */
+insightsRouter.use(protect);
+
 // ---- Sync control (read-only toward MYOB; writes only to our Postgres) ----
 
-insightsRouter.post("/sync/run", async (req, res) => {
+/**
+ * One press of Sync now at a time. Held from the moment a press is let
+ * through until the sync it started is over (or the press was refused after
+ * all). runSync only marks itself running after its first database round
+ * trip, so without this two presses a moment apart both pass
+ * isSyncRunning() and start two syncs side by side.
+ */
+const syncNow = { held: false };
+
+insightsRouter.post("/sync/run", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   // 1.19: Sync now, refused off Render before anything starts (localGuard.ts).
   if (!onRender) {
@@ -178,23 +245,60 @@ insightsRouter.post("/sync/run", async (req, res) => {
     return;
   }
   const mode = req.body?.mode === "full" ? "full" : "incremental";
+  if (isSyncRunning() || syncNow.held) {
+    res.status(409).json({ error: "A sync is already running." });
+    return;
+  }
+  // Nothing is waited for between that look and this line, so only one press can take it.
+  syncNow.held = true;
+  /*
+   * Who pressed Sync now (1.20). The row is written here, as the person, and
+   * the sync is then started outside them: what a sync writes (the derived
+   * BOM, opening balances, the day's snapshot) is the system's own work, and
+   * none of it may carry the name of whoever happened to press the button.
+   * The trigger name passed to runSync is what /sync/status lists for the
+   * run, not a person, and stays as it was.
+   */
+  try {
+    await logChange(getPool(), {
+      entity: "sync",
+      itemUid: null,
+      action: "run_sync",
+      before: null,
+      after: null,
+      detail: { mode, items: [] },
+    });
+  } catch (err) {
+    syncNow.held = false;
+    send500(res, err);
+    return;
+  }
+  // Asked again: the scheduled sync can have started while the row was being
+  // written. The row stays, as the record that this person asked; "started"
+  // is only answered when this press goes on to start one.
   if (isSyncRunning()) {
+    syncNow.held = false;
     res.status(409).json({ error: "A sync is already running." });
     return;
   }
   // Fire and forget: sync can take minutes on first run, longer than proxies allow.
-  runSync(mode, "dashboard")
+  // Let go only when that sync is over, however it ended.
+  runOutsideActor(() => runSync(mode, "dashboard"))
     .then(() => invalidateItemsCache())
-    .catch((err) => console.error("Sync failed:", err));
+    .catch((err) => console.error("Sync failed:", err))
+    .finally(() => {
+      syncNow.held = false;
+    });
   res.status(202).json({ started: true, mode });
 });
 
-insightsRouter.get("/sync/status", async (_req, res) => {
+insightsRouter.get("/sync/status", can("signed_in"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     // `release` rides on the status every open tab already polls, so a deploy
     // or a rollback reaches each tab within a minute. /api/health is unchanged.
-    res.json({ ...(await getSyncStatus()), release });
+    // A login without admin is sent only what its status chip reads (statusFor).
+    res.json({ ...statusFor(principalOf(req), await getSyncStatus()), release });
   } catch (err) {
     send500(res, err);
   }
@@ -202,7 +306,7 @@ insightsRouter.get("/sync/status", async (_req, res) => {
 
 // ---- Insights ----
 
-insightsRouter.get("/overview", async (req, res) => {
+insightsRouter.get("/overview", can("overview"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await overview(windowParams(req)));
@@ -211,7 +315,7 @@ insightsRouter.get("/overview", async (req, res) => {
   }
 });
 
-insightsRouter.get("/items", async (req, res) => {
+insightsRouter.get("/items", can("inventory"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(
@@ -239,7 +343,7 @@ insightsRouter.get("/items", async (req, res) => {
  * By item filter: the same query keys as /items bar the order and the page.
  * Declared before /items/:uid, which would otherwise read "match" as a uid.
  */
-insightsRouter.get("/items/match", async (req, res) => {
+insightsRouter.get("/items/match", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   const text = (k: string) => (typeof req.query[k] === "string" ? (req.query[k] as string) : undefined);
   try {
@@ -259,7 +363,7 @@ insightsRouter.get("/items/match", async (req, res) => {
   }
 });
 
-insightsRouter.get("/items/:uid", async (req, res) => {
+insightsRouter.get("/items/:uid", can("inventory", "purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const detail = await itemDetail(req.params.uid, windowParams(req));
@@ -273,7 +377,7 @@ insightsRouter.get("/items/:uid", async (req, res) => {
   }
 });
 
-insightsRouter.get("/relationships/:uid", async (req, res) => {
+insightsRouter.get("/relationships/:uid", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await relationships(req.params.uid, windowParams(req)));
@@ -282,7 +386,7 @@ insightsRouter.get("/relationships/:uid", async (req, res) => {
   }
 });
 
-insightsRouter.get("/products", async (req, res) => {
+insightsRouter.get("/products", can("products"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(
@@ -297,7 +401,7 @@ insightsRouter.get("/products", async (req, res) => {
   }
 });
 
-insightsRouter.get("/data", async (_req, res) => {
+insightsRouter.get("/data", can("admin"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await dataStatus());
@@ -308,7 +412,7 @@ insightsRouter.get("/data", async (_req, res) => {
 
 // ---- Suppliers (MYOB facts + platform region/lead-time/notes labels) ----
 
-insightsRouter.get("/suppliers", async (req, res) => {
+insightsRouter.get("/suppliers", can("suppliers"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(
@@ -322,7 +426,7 @@ insightsRouter.get("/suppliers", async (req, res) => {
   }
 });
 
-insightsRouter.get("/supplier-options", async (req, res) => {
+insightsRouter.get("/supplier-options", can("item_edits"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await supplierOptions(typeof req.query.q === "string" ? req.query.q : undefined));
@@ -333,7 +437,7 @@ insightsRouter.get("/supplier-options", async (req, res) => {
 
 // ---- Which suppliers an item can be bought from (platform data) ----
 
-insightsRouter.get("/items/:uid/suppliers", async (req, res) => {
+insightsRouter.get("/items/:uid/suppliers", can("inventory"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const data = await itemSuppliers(req.params.uid);
@@ -347,7 +451,7 @@ insightsRouter.get("/items/:uid/suppliers", async (req, res) => {
   }
 });
 
-insightsRouter.post("/items/:uid/suppliers", async (req, res) => {
+insightsRouter.post("/items/:uid/suppliers", can("item_edits"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { supplierUid, isPreferred, supplierItemNumber, notes } = req.body ?? {};
@@ -379,13 +483,12 @@ insightsRouter.post("/items/:uid/suppliers", async (req, res) => {
  * to MYOB's primary field and then to whoever last billed it, so the supplier
  * Allied removed would reappear. `{ ruled: false }` puts it back.
  */
-insightsRouter.post("/items/:uid/no-supplier", async (req, res) => {
+insightsRouter.post("/items/:uid/no-supplier", can("item_edits"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
-    const { ruled, reason, setBy } = req.body ?? {};
+    const { ruled, reason } = req.body ?? {};
     await setItemNoSupplier(req.params.uid, ruled !== false, {
       reason: reason === undefined || reason === null ? null : String(reason),
-      setBy: setBy === undefined || setBy === null ? null : String(setBy),
     });
     res.json({ ok: true });
   } catch (err) {
@@ -394,7 +497,7 @@ insightsRouter.post("/items/:uid/no-supplier", async (req, res) => {
   }
 });
 
-insightsRouter.delete("/items/:uid/suppliers", async (req, res) => {
+insightsRouter.delete("/items/:uid/suppliers", can("item_edits"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const supplierUid = String(req.query.supplierUid ?? "");
@@ -409,7 +512,7 @@ insightsRouter.delete("/items/:uid/suppliers", async (req, res) => {
   }
 });
 
-insightsRouter.post("/suppliers/meta", async (req, res) => {
+insightsRouter.post("/suppliers/meta", can("suppliers"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { supplierUid, region, leadTimeDays, notes } = req.body ?? {};
@@ -432,7 +535,7 @@ insightsRouter.post("/suppliers/meta", async (req, res) => {
 
 // ---- User-provided relationships (platform data, never written to MYOB) ----
 
-insightsRouter.post("/bom", async (req, res) => {
+insightsRouter.post("/bom", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { parentUid, componentUid, qtyPer } = req.body ?? {};
@@ -453,7 +556,7 @@ insightsRouter.post("/bom", async (req, res) => {
  * validates and returns exactly what a commit would do, row by row, so staff
  * can review before anything is written. Platform data only.
  */
-insightsRouter.post("/bom/import", async (req, res) => {
+insightsRouter.post("/bom/import", can("products"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const body = req.body ?? {};
@@ -474,7 +577,7 @@ insightsRouter.post("/bom/import", async (req, res) => {
   }
 });
 
-insightsRouter.get("/bom/blindspots", async (req, res) => {
+insightsRouter.get("/bom/blindspots", can("products"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await bomBlindspots(windowParams(req)));
@@ -483,7 +586,7 @@ insightsRouter.get("/bom/blindspots", async (req, res) => {
   }
 });
 
-insightsRouter.delete("/bom", async (req, res) => {
+insightsRouter.delete("/bom", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const parentUid = String(req.query.parentUid ?? "");
@@ -502,7 +605,7 @@ insightsRouter.delete("/bom", async (req, res) => {
 // ---- P1: stocktake-anchored stock ledger --------------------------------
 
 /** Adjustments that look like physical counts, for Allied to confirm or reject. */
-insightsRouter.get("/stocktakes", async (_req, res) => {
+insightsRouter.get("/stocktakes", can("admin"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json({
@@ -518,7 +621,7 @@ insightsRouter.get("/stocktakes", async (_req, res) => {
  * Record Allied's decision on one candidate. Detection only proposes — memo
  * wording is too inconsistent for a regex to define an anchor on its own.
  */
-insightsRouter.post("/stocktakes/:uid/confirm", async (req, res) => {
+insightsRouter.post("/stocktakes/:uid/confirm", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const isStocktake = req.body?.isStocktake;
@@ -529,7 +632,6 @@ insightsRouter.post("/stocktakes/:uid/confirm", async (req, res) => {
     const result = await confirmStocktake({
       adjustmentUid: req.params.uid,
       isStocktake,
-      confirmedBy: typeof req.body?.confirmedBy === "string" ? req.body.confirmedBy : null,
       note: typeof req.body?.note === "string" ? req.body.note : null,
     });
     invalidatePositionCaches();
@@ -540,7 +642,7 @@ insightsRouter.post("/stocktakes/:uid/confirm", async (req, res) => {
 });
 
 /** On-hand for every item as at a date, from the anchored ledger. */
-insightsRouter.get("/positions", async (req, res) => {
+insightsRouter.get("/positions", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const asAt = typeof req.query.asAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.asAt)
@@ -565,7 +667,7 @@ insightsRouter.get("/positions", async (req, res) => {
 });
 
 /** The audit trail behind one item's figure: anchor, then every movement since. */
-insightsRouter.get("/ledger/:uid", async (req, res) => {
+insightsRouter.get("/ledger/:uid", can("inventory"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const asAt = typeof req.query.asAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.asAt)
@@ -578,7 +680,7 @@ insightsRouter.get("/ledger/:uid", async (req, res) => {
 });
 
 /** Dates for which a stored position snapshot exists — the historical trail. */
-insightsRouter.get("/snapshots", async (_req, res) => {
+insightsRouter.get("/snapshots", can("admin"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json({ snapshots: await snapshotDates() });
@@ -588,17 +690,35 @@ insightsRouter.get("/snapshots", async (_req, res) => {
 });
 
 /** Force a snapshot for today. Normally the sync does this automatically. */
-insightsRouter.post("/snapshots", async (req, res) => {
+insightsRouter.post("/snapshots", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
-    res.json(await snapshotPositions({ overwrite: req.body?.overwrite === true }));
+    const overwrite = req.body?.overwrite === true;
+    // Named once, so the rows counted on each side are the day the snapshot writes.
+    const date = businessToday();
+    const before = { rows: await snapshotRows(date) };
+    const result = await snapshotPositions({ asAt: date, overwrite });
+    /*
+     * Logged here, after the write, and not inside snapshotPositions (1.20):
+     * the sync takes the same snapshot at the end of every run, and no person
+     * made those.
+     */
+    await logChange(getPool(), {
+      entity: "snapshot",
+      itemUid: null,
+      action: "take_snapshot",
+      before,
+      after: { rows: await snapshotRows(date) },
+      detail: { date, overwrite, items: [] },
+    });
+    res.json(result);
   } catch (err) {
     send500(res, err);
   }
 });
 
 /** Record a physical count Allied performed — this is what diverges us from MYOB. */
-insightsRouter.post("/counts", async (req, res) => {
+insightsRouter.post("/counts", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { itemUid, countDate, countedQty } = req.body ?? {};
@@ -618,7 +738,6 @@ insightsRouter.post("/counts", async (req, res) => {
       itemUid,
       countDate,
       countedQty,
-      enteredBy: typeof req.body?.enteredBy === "string" ? req.body.enteredBy : null,
       note: typeof req.body?.note === "string" ? req.body.note : null,
     });
     invalidatePositionCaches();
@@ -629,7 +748,7 @@ insightsRouter.post("/counts", async (req, res) => {
 });
 
 /** Bulk count entry. Send dryRun to validate a pasted sheet before committing. */
-insightsRouter.post("/counts/import", async (req, res) => {
+insightsRouter.post("/counts/import", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const rows = Array.isArray(req.body?.rows) ? req.body.rows : null;
@@ -644,7 +763,6 @@ insightsRouter.post("/counts/import", async (req, res) => {
     const result = await importCounts({
       rows,
       countDate,
-      enteredBy: typeof req.body?.enteredBy === "string" ? req.body.enteredBy : null,
       dryRun: req.body?.dryRun === true,
     });
     // A dry run writes nothing, so there is nothing to drop.
@@ -656,7 +774,7 @@ insightsRouter.post("/counts/import", async (req, res) => {
 });
 
 /** Items where our figures disagree with MYOB's, ranked by what it is worth. */
-insightsRouter.get("/divergence", async (_req, res) => {
+insightsRouter.get("/divergence", can("admin"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await divergenceReport());
@@ -666,7 +784,7 @@ insightsRouter.get("/divergence", async (_req, res) => {
 });
 
 /** The as-at stock position as a spreadsheet — the month-end deliverable. */
-insightsRouter.get("/positions.csv", async (req, res) => {
+insightsRouter.get("/positions.csv", can("overview"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const asAt =
@@ -684,7 +802,7 @@ insightsRouter.get("/positions.csv", async (req, res) => {
 });
 
 /** Values behind the facet menus — nothing suppressed, counts included. */
-insightsRouter.get("/facets", async (_req, res) => {
+insightsRouter.get("/facets", can("inventory", "purchasing"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await facetValues());
@@ -694,7 +812,7 @@ insightsRouter.get("/facets", async (_req, res) => {
 });
 
 /** Allied's own tags on an item. Never written to MYOB. */
-insightsRouter.post("/items/:uid/tags", async (req, res) => {
+insightsRouter.post("/items/:uid/tags", can("tags"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const tag = typeof req.body?.tag === "string" ? req.body.tag : "";
@@ -702,13 +820,19 @@ insightsRouter.post("/items/:uid/tags", async (req, res) => {
       res.status(400).json({ error: "tag is required." });
       return;
     }
-    res.json(await addItemTag({ itemUid: req.params.uid, tag, createdBy: "dashboard" }));
+    // What a tag may not be is the sender's mistake: refused before anything is written.
+    const problem = tagProblem(tag);
+    if (problem) {
+      res.status(400).json({ error: problem });
+      return;
+    }
+    res.json(await addItemTag({ itemUid: req.params.uid, tag }));
   } catch (err) {
     send500(res, err);
   }
 });
 
-insightsRouter.delete("/items/:uid/tags", async (req, res) => {
+insightsRouter.delete("/items/:uid/tags", can("tags"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const tag = typeof req.query.tag === "string" ? req.query.tag : "";
@@ -727,7 +851,7 @@ insightsRouter.delete("/items/:uid/tags", async (req, res) => {
  * Items Allied have bought from more than one supplier, read from their own
  * purchase history. GET previews; POST writes them into the item supplier list.
  */
-insightsRouter.get("/supplier-suggestions", async (req, res) => {
+insightsRouter.get("/supplier-suggestions", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const suggestions = await suggestSuppliersFromHistory({
@@ -744,7 +868,7 @@ insightsRouter.get("/supplier-suggestions", async (req, res) => {
   }
 });
 
-insightsRouter.post("/supplier-suggestions/apply", async (req, res) => {
+insightsRouter.post("/supplier-suggestions/apply", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(
@@ -763,7 +887,7 @@ insightsRouter.post("/supplier-suggestions/apply", async (req, res) => {
  * GET previews with the evidence behind each conclusion; POST stores the
  * confident ones. Conflicting or unevidenced suppliers are always left unset.
  */
-insightsRouter.get("/supplier-regions", async (_req, res) => {
+insightsRouter.get("/supplier-regions", can("admin"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     const all = await suggestSupplierRegions();
@@ -782,7 +906,7 @@ insightsRouter.get("/supplier-regions", async (_req, res) => {
   }
 });
 
-insightsRouter.post("/supplier-regions/apply", async (_req, res) => {
+insightsRouter.post("/supplier-regions/apply", can("admin"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await applySupplierRegions());
@@ -794,7 +918,7 @@ insightsRouter.post("/supplier-regions/apply", async (_req, res) => {
 // ---- P5 + P6: the purchasing cart ----------------------------------------
 
 /** Items needing an order, each under its preferred supplier (else the fallback). */
-insightsRouter.get("/cart", async (req, res) => {
+insightsRouter.get("/cart", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await purchaseCart(windowParams(req)));
@@ -804,7 +928,7 @@ insightsRouter.get("/cart", async (req, res) => {
 });
 
 /** Edit a quantity, add a note, or strike a line from one supplier. */
-insightsRouter.post("/cart/line", async (req, res) => {
+insightsRouter.post("/cart/line", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { itemUid, supplierUid, qty, state, note } = req.body ?? {};
@@ -832,7 +956,7 @@ insightsRouter.post("/cart/line", async (req, res) => {
 });
 
 /** Choose one supplier; the item leaves every other bucket in the same action. */
-insightsRouter.post("/cart/select", async (req, res) => {
+insightsRouter.post("/cart/select", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { itemUid, supplierUid } = req.body ?? {};
@@ -855,7 +979,7 @@ insightsRouter.post("/cart/select", async (req, res) => {
 });
 
 /** Deliberately split one item's quantity across several suppliers. */
-insightsRouter.post("/cart/split", async (req, res) => {
+insightsRouter.post("/cart/split", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { itemUid, parts } = req.body ?? {};
@@ -880,7 +1004,7 @@ insightsRouter.post("/cart/split", async (req, res) => {
   }
 });
 
-insightsRouter.post("/cart/reset", async (_req, res) => {
+insightsRouter.post("/cart/reset", can("purchasing"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json({ cleared: await resetCart() });
@@ -890,7 +1014,7 @@ insightsRouter.post("/cart/reset", async (_req, res) => {
 });
 
 /** Per-supplier order sheet, with unresolved duplicates flagged in the file. */
-insightsRouter.get("/cart.csv", async (req, res) => {
+insightsRouter.get("/cart.csv", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const out = await cartExport(windowParams(req));
@@ -904,7 +1028,7 @@ insightsRouter.get("/cart.csv", async (req, res) => {
 });
 
 /** Reverse a supplier choice or split; the item returns to its preferred supplier. */
-insightsRouter.post("/cart/undo", async (req, res) => {
+insightsRouter.post("/cart/undo", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const itemUid = req.body?.itemUid;
@@ -921,7 +1045,7 @@ insightsRouter.post("/cart/undo", async (req, res) => {
 
 /** One-item cart actions that take only the item uid. */
 const itemAction = (path: string, fn: (itemUid: string) => Promise<void>) =>
-  insightsRouter.post(path, async (req, res) => {
+  insightsRouter.post(path, can("purchasing"), async (req, res) => {
     if (!requireDb(res)) return;
     try {
       const itemUid = req.body?.itemUid;
@@ -948,7 +1072,7 @@ itemAction("/cart/use-preferred", usePreferredSupplier);
  * Keep an earlier pick that disagrees with the preferred supplier, and stop the
  * warning for it. The warning returns if the preferred supplier changes again.
  */
-insightsRouter.post("/cart/keep-pick", async (req, res) => {
+insightsRouter.post("/cart/keep-pick", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const itemUid = req.body?.itemUid;
@@ -989,7 +1113,7 @@ function minStockFilters(src: Record<string, unknown>): MinStockFilters {
   };
 }
 
-insightsRouter.get("/min-stock", async (req, res) => {
+insightsRouter.get("/min-stock", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await minStockReview(minStockFilters(req.query as Record<string, unknown>)));
@@ -999,7 +1123,7 @@ insightsRouter.get("/min-stock", async (req, res) => {
 });
 
 /** Apply the chosen window to every item the filters select. Manual figures are left alone. */
-insightsRouter.post("/min-stock/apply", async (req, res) => {
+insightsRouter.post("/min-stock/apply", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const f = minStockFilters(req.body ?? {});
@@ -1007,7 +1131,7 @@ insightsRouter.post("/min-stock/apply", async (req, res) => {
       res.status(400).json({ error: "windowMonths must be 6, 12 or 18." });
       return;
     }
-    res.json(await applyWindowToView(f, "dashboard"));
+    res.json(await applyWindowToView(f, actorName()));
   } catch (err) {
     send500(res, err);
   }
@@ -1018,7 +1142,7 @@ insightsRouter.post("/min-stock/apply", async (req, res) => {
  * item-level figures instead, so they fall back to their suppliers. Either way
  * any window-based minimum on those items is re-derived in the same call.
  */
-insightsRouter.post("/min-stock/lead-time/apply", async (req, res) => {
+insightsRouter.post("/min-stock/lead-time/apply", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const body = req.body ?? {};
@@ -1027,14 +1151,14 @@ insightsRouter.post("/min-stock/lead-time/apply", async (req, res) => {
       res.status(400).json({ error: "leadTimeDays must be between 1 and 365, or null to clear." });
       return;
     }
-    res.json(await applyLeadTimeToView(minStockFilters(body), days, "dashboard"));
+    res.json(await applyLeadTimeToView(minStockFilters(body), days, actorName()));
   } catch (err) {
     send500(res, err);
   }
 });
 
 /** Lead time on one item. */
-insightsRouter.post("/min-stock/:uid/lead-time", async (req, res) => {
+insightsRouter.post("/min-stock/:uid/lead-time", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const days = Number(req.body?.leadTimeDays);
@@ -1042,32 +1166,32 @@ insightsRouter.post("/min-stock/:uid/lead-time", async (req, res) => {
       res.status(400).json({ error: "leadTimeDays must be between 1 and 365." });
       return;
     }
-    res.json({ ok: true, ...(await setItemLeadTime({ itemUid: req.params.uid, leadTimeDays: days, setBy: "dashboard" })) });
+    res.json({ ok: true, ...(await setItemLeadTime({ itemUid: req.params.uid, leadTimeDays: days, setBy: actorName() })) });
   } catch (err) {
     send500(res, err);
   }
 });
 
-insightsRouter.delete("/min-stock/:uid/lead-time", async (req, res) => {
+insightsRouter.delete("/min-stock/:uid/lead-time", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
-    res.json({ ok: true, ...(await clearItemLeadTime(req.params.uid, "dashboard")) });
+    res.json({ ok: true, ...(await clearItemLeadTime(req.params.uid, actorName())) });
   } catch (err) {
     send500(res, err);
   }
 });
 
 /** Refresh every window-based minimum with today's figures, each on its own window. */
-insightsRouter.post("/min-stock/recalculate", async (_req, res) => {
+insightsRouter.post("/min-stock/recalculate", can("purchasing"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
-    res.json(await recalculateWindowMinimums("dashboard"));
+    res.json(await recalculateWindowMinimums(actorName()));
   } catch (err) {
     send500(res, err);
   }
 });
 
-insightsRouter.get("/min-stock.csv", async (req, res) => {
+insightsRouter.get("/min-stock.csv", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const out = await minStockCsv(minStockFilters(req.query as Record<string, unknown>));
@@ -1081,7 +1205,7 @@ insightsRouter.get("/min-stock.csv", async (req, res) => {
 });
 
 /** One item: `windowMonths` applies that window's figure, `minLevel` sets it by hand. */
-insightsRouter.post("/min-stock/:uid", async (req, res) => {
+insightsRouter.post("/min-stock/:uid", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const { windowMonths, minLevel } = req.body ?? {};
@@ -1093,7 +1217,7 @@ insightsRouter.post("/min-stock/:uid", async (req, res) => {
       const out = await applyWindowMinimum({
         itemUid: req.params.uid,
         windowMonths: Number(windowMonths) as 6 | 12 | 18,
-        setBy: "dashboard",
+        setBy: actorName(),
       });
       res.json({ ok: true, ...out });
       return;
@@ -1102,7 +1226,7 @@ insightsRouter.post("/min-stock/:uid", async (req, res) => {
       res.status(400).json({ error: "Send windowMonths (6, 12 or 18) or minLevel (a number of zero or more)." });
       return;
     }
-    await setManualMinimum({ itemUid: req.params.uid, minLevel, setBy: "dashboard" });
+    await setManualMinimum({ itemUid: req.params.uid, minLevel, setBy: actorName() });
     res.json({ ok: true, minLevel });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1110,7 +1234,7 @@ insightsRouter.post("/min-stock/:uid", async (req, res) => {
   }
 });
 
-insightsRouter.delete("/min-stock/:uid", async (req, res) => {
+insightsRouter.delete("/min-stock/:uid", can("purchasing"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     await clearMinimum(req.params.uid);
@@ -1130,7 +1254,7 @@ insightsRouter.delete("/min-stock/:uid", async (req, res) => {
  */
 
 /** Kits on hand, kits buildable, and the two together. */
-insightsRouter.get("/kits/availability", async (req, res) => {
+insightsRouter.get("/kits/availability", can("products"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     res.json(await kitAvailability(windowParams(req)));
@@ -1140,7 +1264,7 @@ insightsRouter.get("/kits/availability", async (req, res) => {
 });
 
 /** Build versus buy for one item, with what it is made of. */
-insightsRouter.get("/kits/:uid", async (req, res) => {
+insightsRouter.get("/kits/:uid", can("inventory"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const detail = await kitDetail(req.params.uid, windowParams(req));
@@ -1159,7 +1283,7 @@ insightsRouter.get("/kits/:uid", async (req, res) => {
  * 'buy_allowed'. This is also the conversion mechanism the brief asks for:
  * every figure downstream recomputes from it, hence the cache invalidation.
  */
-insightsRouter.post("/kits/:uid/form", async (req, res) => {
+insightsRouter.post("/kits/:uid/form", can("item_edits"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const form = req.body?.form;
@@ -1171,7 +1295,6 @@ insightsRouter.post("/kits/:uid/form", async (req, res) => {
       itemUid: req.params.uid,
       form,
       note: typeof req.body?.note === "string" ? req.body.note : null,
-      decidedBy: typeof req.body?.decidedBy === "string" ? req.body.decidedBy : null,
     });
     invalidateItemsCache();
     res.json({ ok: true, form });
@@ -1181,7 +1304,7 @@ insightsRouter.post("/kits/:uid/form", async (req, res) => {
 });
 
 /** Undo the override, so the item falls back to what its bills say. */
-insightsRouter.delete("/kits/:uid/form", async (req, res) => {
+insightsRouter.delete("/kits/:uid/form", can("item_edits"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     await clearKitForm(req.params.uid);
@@ -1192,7 +1315,7 @@ insightsRouter.delete("/kits/:uid/form", async (req, res) => {
   }
 });
 
-insightsRouter.get("/items.csv", async (req, res) => {
+insightsRouter.get("/items.csv", can("admin"), async (req, res) => {
   if (!requireDb(res)) return;
   try {
     const win = windowParams(req);
@@ -1222,7 +1345,7 @@ insightsRouter.get("/items.csv", async (req, res) => {
 });
 
 /** The supplier list as a spreadsheet, with measured lead times. */
-insightsRouter.get("/suppliers.csv", async (_req, res) => {
+insightsRouter.get("/suppliers.csv", can("suppliers"), async (_req, res) => {
   if (!requireDb(res)) return;
   try {
     res

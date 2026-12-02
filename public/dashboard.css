@@ -101,13 +101,22 @@ body {
 
 .side-note { margin: 0; color: var(--muted); font-size: 0.68rem; line-height: 1.5; }
 
+/* Who is signed in, and the way out (1.20). The name is the largest thing in
+   the foot: on a shared PC it is how the next person sees the page isn't theirs. */
+.side-user { display: grid; gap: 0.45rem; padding-bottom: 0.7rem; border-bottom: 1px solid var(--line); }
+.side-user[hidden] { display: none; }
+.side-user-name { margin: 0; color: var(--muted); font-size: 0.74rem; line-height: 1.4; overflow-wrap: anywhere; }
+.side-user-name strong { color: var(--ink-deep); font-family: var(--font-display); font-size: 0.95rem; }
+.side-user-actions { display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; }
+.side-user-actions .help-btn { text-decoration: underline; }
+
 /* ---------- release (1.0): footer version, reload banner, What's new ---------- */
 
 .side-version { margin: 0; color: var(--muted); font-size: 0.68rem; line-height: 1.5; }
 .side-version .help-btn { font-size: inherit; text-decoration: underline; }
 
-/* Below the key overlay (50) and the drawers and modals (60), so it never
-   covers a drawer's Close button; it stays above the page it scrolls over. */
+/* Below the drawers and modals (60), so it never covers a drawer's Close
+   button; it stays above the page it scrolls over. */
 .release-banner {
   position: sticky;
   top: 0;
@@ -738,36 +747,147 @@ tr.expand-row:hover > td { background: #fbf9f6; }
   .expand-grid, .expand-extra-grid, .expand-order-grid { grid-template-columns: 1fr; }
 }
 
-/* ---------- overlay ---------- */
+/* ---------- sign-in screen (1.20) ----------
+   Replaces the access-key overlay. That one was a see-through backdrop at
+   layer 50, under the drawers (60) and the toast (70): after a sign-out the
+   last person's figures stayed readable behind it and an open Compare drawer
+   kept working on top of it. The gate is opaque and above them all. */
 
-.overlay {
+/* While nobody is signed in the page itself is not drawn at all. */
+body.signed-out .app { display: none; }
+
+.gate {
   position: fixed;
   inset: 0;
-  background: rgba(34, 38, 42, 0.55);
+  z-index: 80;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: clamp(1rem, 9vh, 5rem) 1rem 2rem;
+  overflow-y: auto;
+  background: var(--paper);
+}
+/* The display rule above would otherwise defeat the HTML hidden attribute. */
+.gate[hidden] { display: none; }
+
+.gate-wait { margin: 0; color: var(--muted); }
+
+.gate-card {
+  display: grid;
+  gap: 0.9rem;
+  width: min(26rem, 100%);
+  padding: 1.8rem 1.8rem 1.5rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--brand);
+  box-shadow: 0 10px 34px rgba(34, 38, 42, 0.1);
+}
+.gate-card[hidden] { display: none; }
+.gate-logo { width: 11rem; height: auto; }
+.gate-card h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.5rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink-deep);
+}
+.gate-lede { margin: 0; font-size: 0.88rem; line-height: 1.55; }
+
+.gate-fields { display: grid; gap: 0.4rem; }
+.gate-fields[hidden] { display: none; }
+.gate-fields label {
+  margin-top: 0.45rem;
+  font-family: var(--font-display);
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--ink-deep);
+}
+/* 16px and up: big enough to read across a counter, and a phone does not
+   zoom the page when a box that size takes the cursor. */
+.gate-fields input[type="text"],
+.gate-fields input[type="email"],
+.gate-fields input[type="password"] {
+  width: 100%;
+  padding: 0.7rem 0.75rem;
+  border: 1px solid rgba(60, 65, 70, 0.4);
+  background: #fff;
+  color: var(--ink-deep);
+  font: inherit;
+  font-size: 1.05rem;
+}
+.gate-fields input:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; border-color: var(--brand); }
+/* The code shows as dots. It is a text box (see dashboard.html), so the
+   masking is done here. */
+.gate-fields input.gate-code {
+  width: 9.5rem;
+  font-size: 1.5rem;
+  letter-spacing: 0.45em;
+  -webkit-text-security: disc;
+}
+/* The tick box reads as a sentence, not as a field heading. */
+.gate-fields label.gate-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin-top: 0.7rem;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--ink);
+  cursor: pointer;
+}
+.gate-check input { flex: none; width: 1.05rem; height: 1.05rem; margin: 0.1rem 0 0; accent-color: var(--brand); }
+.gate-hint { margin: 0; color: var(--muted); font-size: 0.76rem; line-height: 1.5; }
+
+.gate-note,
+.gate-error { margin: 0; padding: 0.65rem 0.8rem; font-size: 0.84rem; line-height: 1.5; }
+.gate-note { border-left: 3px solid var(--warn); background: var(--warn-bg); color: var(--warn); }
+.gate-error { border-left: 3px solid var(--fail); background: var(--fail-bg); color: var(--fail); font-weight: 600; }
+.gate-note[hidden], .gate-error[hidden] { display: none; }
+
+.gate-submit { justify-content: center; width: 100%; padding: 0.8rem 1rem; font-size: 0.95rem; }
+.gate-switch { justify-self: start; font-size: 0.8rem; }
+.gate-switch[hidden] { display: none; }
+
+/* Wrong codes tried on this login from elsewhere (said once after signing
+   in), or a Switch user that could not reach the server. It stays until
+   closed. Laid out as the reload banner is. */
+.session-note {
   display: flex;
   align-items: center;
-  justify-content: center;
-  z-index: 50;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.65rem 1.6rem;
+  border-bottom: 1px solid rgba(163, 59, 47, 0.4);
+  background: #f6e3df;
+  color: var(--fail);
+  font-size: 0.8rem;
+  font-weight: 600;
 }
+.session-note[hidden] { display: none; }
 
-/* The display rule above would otherwise defeat the HTML hidden attribute. */
-.overlay[hidden] {
-  display: none;
+/* The idle warning: above drawers and modals (60) and the toast (70), since
+   whatever is open the person has a minute to see it; under the gate. At the
+   foot of the window, clear of the reload banner at the top. */
+.idle-banner {
+  position: fixed;
+  bottom: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 75;
+  max-width: calc(100vw - 2rem);
+  padding: 0.6rem 1rem;
+  border: 1px solid rgba(154, 106, 29, 0.4);
+  background: #f6ead6;
+  color: var(--warn);
+  font-size: 0.8rem;
+  font-weight: 600;
+  box-shadow: 0 6px 24px rgba(34, 38, 42, 0.18);
 }
-
-.key-card {
-  background: #fff;
-  border: 1px solid var(--line);
-  padding: 1.5rem;
-  width: min(360px, calc(100% - 2rem));
-  display: grid;
-  gap: 0.7rem;
-}
-
-.key-card h2 { margin: 0; font-family: var(--font-display); }
-.key-card p { margin: 0; font-size: 0.78rem; color: var(--muted); }
-.key-card input { font: inherit; padding: 0.6rem; border: 1px solid var(--line); }
-.key-error { color: var(--fail); }
+.idle-banner[hidden] { display: none; }
 
 .glossary dt { font-weight: 600; color: var(--ink-deep); margin-top: 0.6rem; }
 .glossary dd { margin: 0.15rem 0 0 0; color: var(--muted); font-size: 0.74rem; line-height: 1.5; }

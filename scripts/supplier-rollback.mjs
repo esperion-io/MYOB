@@ -23,7 +23,7 @@
  *   node scripts/supplier-rollback.mjs diff [--from NAME] [--csv out.csv]
  *   node scripts/supplier-rollback.mjs snapshot NAME --apply --confirm DB
  *   node scripts/supplier-rollback.mjs restore suppliers|cart|all [--from NAME] [--items N1,N2] [--accept-mismatch] [--apply --confirm DB]
- *   node scripts/supplier-rollback.mjs log [--item N] [--limit 50]
+ *   node scripts/supplier-rollback.mjs log [--item N] [--limit 50] [--sessions]
  *   node scripts/supplier-rollback.mjs undo ID [--force] [--apply --confirm DB]
  *   node scripts/supplier-rollback.mjs prepare-main-rollback [--apply --confirm DB]
  *
@@ -52,13 +52,13 @@ const DEFAULT_BACKUP = "pre_preferred_fix";
 /* ---------- arguments: strict, so a typo can never widen a restore ---------- */
 
 const VALUE_OPTIONS = new Set(["csv", "items", "item", "limit", "from", "confirm"]);
-const FLAG_OPTIONS = new Set(["apply", "force", "accept-mismatch"]);
+const FLAG_OPTIONS = new Set(["apply", "force", "accept-mismatch", "sessions"]);
 const ALLOWED = {
   status: [],
   diff: ["from", "csv"],
   snapshot: ["apply", "confirm"],
   restore: ["from", "items", "apply", "confirm", "accept-mismatch"],
-  log: ["item", "limit"],
+  log: ["item", "limit", "sessions"],
   undo: ["apply", "confirm", "force"],
   "prepare-main-rollback": ["apply", "confirm"],
 };
@@ -468,14 +468,18 @@ async function showLog() {
   const items = await uidsForNumbers(opt("item"));
   const limit = Number(opt("limit") ?? 50);
   if (!Number.isInteger(limit) || limit < 1) fail("--limit must be a whole number.");
+  // From 1.20 the log also holds every sign-in and sign-out (entity
+  // "session"), which would crowd the changes out of the newest 50 rows. They
+  // are left out unless --sessions asks for them.
   const r = await pool.query(
     `SELECT l.id, l.changed_at, l.entity, l.action, it.number, l.detail
      FROM platform_change_log l LEFT JOIN myob_items it ON it.uid = l.item_uid
-     WHERE $2::text[] IS NULL OR l.item_uid = ANY($2)
+     WHERE ($2::text[] IS NULL OR l.item_uid = ANY($2)
         OR (l.item_uid IS NULL AND (l.detail->'items' IS NULL OR jsonb_typeof(l.detail->'items') = 'null'
-            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(l.detail->'items') u WHERE u = ANY($2))))
+            OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(l.detail->'items') u WHERE u = ANY($2)))))
+       AND ($3::boolean OR l.entity <> 'session')
      ORDER BY l.id DESC LIMIT $1`,
-    [limit, items],
+    [limit, items, flag("sessions")],
   );
   for (const x of r.rows)
     console.log(`#${x.id}\t${x.changed_at.toISOString()}\t${x.entity}\t${x.action}\t${x.number ?? "(all)"}\t${JSON.stringify(x.detail)}`);

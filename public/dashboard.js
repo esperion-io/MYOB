@@ -47,6 +47,9 @@ import {
 import { gapCell, gapSentence, gapTile, hasGapFields, outlookModel } from "./gaps.js";
 import { figuresLine, hasUnseen, newVersions, releaseDays, releaseTitle } from "./whats-new.js";
 import { inventoryHashFor, overviewTileHash, overviewTileState, usedInCount, usedInTitle } from "./inventory.js";
+import { idleState, landingRoute, navVisible, signInProblem, unauthorisedKind, viewAllowed } from "./session.js";
+import { renderUsersPage } from "./users.js";
+import { renderActivityPage } from "./activity.js";
 
 /*
  * Which version this tab is running, and what each version changed (1.0).
@@ -64,9 +67,28 @@ import { inventoryHashFor, overviewTileHash, overviewTileState, usedInCount, use
  * its entry, marked `withdrawn: "<the version that withdrew it>"`, so the list
  * still explains what was live on a given day.
  */
-const UI_VERSION = "1.19.0";
+const UI_VERSION = "1.20.0";
 
 const RELEASES = [
+  {
+    version: "1.20.0",
+    // Set to the ship date when it ships (planned Tue 15 Dec 2026).
+    date: "2026-12-15",
+    stage: "Stage 22: Sign in as yourself",
+    title: "Everyone signs in as themselves, and sees only their own pages",
+    summary: "The shared access key is replaced by personal sign-ins: staff use their name and a 4-digit code, admins an email and password. Each person sees the pages they've been given, and every change is recorded against whoever made it.",
+    numbersChanged: false,
+    changes: [
+      "A sign-in screen replaces the access key. Staff type their name and a 4-digit code; admins sign in with an email and password, and can choose to stay signed in for 30 days on their own computer.",
+      "Users (admins only): add a person, choose Staff or Warehouse, tick the pages they can open, reset a code, unlock or deactivate a login.",
+      "Staff and warehouse logins open Inventory and item pages. Overview, Products & BOM, Suppliers and Purchasing stay with admins unless you tick them for someone. Stock counts, Data & Sync, Users and Activity are for admins only.",
+      "Five wrong codes lock a login until an admin unlocks it on the Users page.",
+      "On shared PCs: Switch user in the sidebar, and a login signs itself out after 15 minutes without activity unless an admin chose to stay signed in.",
+      "Activity (admins only): every change with who made it, when, and the figure before and after. Sign-ins and changes to logins are listed too.",
+    ],
+    numbers: "None. Stock, cover, risk, suggested quantities, the Order list and the exports are exactly as before.",
+    check: "Admins: open the dashboard and you are asked to sign in. Sign in, change a minimum, then open Activity: the change is listed with your name, the time and the old and new figure.",
+  },
   {
     version: "1.19.0",
     // Set to the ship date. Ships after 1.18.0. Nothing here names a live
@@ -525,10 +547,10 @@ const main = document.getElementById("main");
 const nav = document.getElementById("nav");
 const syncDot = document.getElementById("sync-dot");
 const syncChipText = document.getElementById("sync-chip-text");
-const keyOverlay = document.getElementById("key-overlay");
-const keyForm = document.getElementById("key-form");
-const keyInput = document.getElementById("key-input");
-const keyError = document.getElementById("key-error");
+// The sign-in screen (1.20) and the two forms it can show.
+const gate = document.getElementById("gate");
+const signInForm = document.getElementById("signin-form");
+const passwordForm = document.getElementById("password-form");
 
 /**
  * One glossary for the whole app. `short` powers hover tooltips on columns and
@@ -792,6 +814,12 @@ const KIT_FORM_LABEL = {
   buy_allowed: ["Bought complete", "brand"],
 };
 
+/** The two forms an item page offers, each with the line that says what it means. */
+const KIT_FORM_CHOICES = [
+  ["made_here", "Made here", "Built from parts. No purchase order is raised for it."],
+  ["buy_allowed", "Bought complete", "A supplier sells it ready-made."],
+];
+
 function withheldReason(reason) {
   return {
     never_bought: "Allied have never bought this complete, so there is no purchase price to put on it — the quantity is reported as something to build instead",
@@ -875,6 +903,43 @@ function regionChip(region, source) {
   return `<span class="badge ${tone}" title="${title}">${esc(region)}${mark}</span>`;
 }
 let syncPollTimer = null;
+
+/*
+ * Who is signed in (1.20). Declared up here with the other page state for the
+ * same reason as facetCache above: route() and pollSyncChip() are called while
+ * this module is still loading, and both look at `session` before anything
+ * else.
+ *   session      the body of GET /api/session while the page is open: the
+ *                person, what their login includes (`can`) and their idle
+ *                limit. Null until the server has said who is signed in, and
+ *                again from the moment it says nobody is. While it is null
+ *                nothing is drawn and nothing is asked of the server.
+ *   csrfToken    sent with every write; the server ties it to this one
+ *                session. Kept apart from `session` because an admin made to
+ *                choose a password writes before the page is opened.
+ *   gateShows    which part of the sign-in screen is up: "wait", "signin",
+ *                "password" or "message"; "" when the page itself shows.
+ *   signInKind   the form on the sign-in screen: "staff" (name and code) or
+ *                "admin" (email and password).
+ *   activity     the idle clock: when this tab last saw the person move
+ *                (lastInputAt), when another tab last did (lastSharedAt), when
+ *                that was last passed to the other tabs (lastStoredAt), when
+ *                the status poll last got word to the server that someone was
+ *                here (lastPollAt), and the one-second check (timer). Also
+ *                what afSessionChange held when this tab asked who is signed
+ *                in (changeSeen): the idle check goes by it to tell a page
+ *                that slept through a change of person (checkIdle).
+ */
+let session = null;
+let csrfToken = "";
+let gateShows = "wait";
+let signInKind = "staff";
+const activity = { lastInputAt: 0, lastSharedAt: 0, lastStoredAt: 0, lastPollAt: 0, timer: null, changeSeen: null };
+
+/** Whether the signed-in person's login includes a permission. Nobody signed in: no. */
+function userCan(permission) {
+  return session?.can?.[permission] === true;
+}
 
 /* ---------- helpers ---------- */
 
@@ -1123,74 +1188,821 @@ function demandBarsHtml(monthlyDemand, barHeight = 100, monthCount = 12) {
 
 /* ---------- data access ---------- */
 
-let memoryKey = "";
-
-function accessKey() {
-  try {
-    return localStorage.getItem("afDashboardKey") || memoryKey;
-  } catch {
-    return memoryKey;
-  }
-}
-
-function saveKey(value) {
-  memoryKey = value;
-  try {
-    localStorage.setItem("afDashboardKey", value);
-  } catch {
-    // Private browsing / blocked storage: memoryKey keeps the session working.
-  }
-}
+/*
+ * The sign-in and password forms post what a person typed. A 401 to one of
+ * these is the server saying "that doesn't match", so it stays with the form
+ * that sent it instead of being read as "nobody is signed in".
+ */
+const TYPED_SECRET_POSTS = new Set(["POST /api/session", "POST /api/session/password"]);
 
 /*
- * Every write says which version of the page sent it (1.0).
+ * Every request the dashboard makes goes through here.
  *
- * The server refuses a write whose `x-ui-version` differs from its own (409),
- * which closes the up-to-a-minute gap between a deploy and the next poll
- * raising the banner. Once the banner is up the write is not even sent: the
- * server it would reach may be older than 1.0 and have no such check.
+ * A write says which version of the page sent it (1.0). The server refuses a
+ * write whose `x-ui-version` differs from its own (409), which closes the
+ * up-to-a-minute gap between a deploy and the next poll raising the banner.
+ * Once the banner is up the write is not even sent: the server it would reach
+ * may be older than 1.0 and have no such check.
+ *
+ * Who is asking is the browser's session cookie (1.20), so nothing here
+ * carries a key. A write also sends `x-csrf-token`, which the server ties to
+ * that one session: a tab still showing the previous person after Switch user
+ * cannot save as the next one. The access key 1.19 kept in this browser
+ * (afDashboardKey) is neither read nor removed: after a rollback to 1.19 it
+ * is what lets the page back in.
+ *
+ * A refusal is thrown as an Error carrying the answer's `status` and `body`,
+ * and a `kind` when it is about the session rather than the request:
+ *   "sign_in"     nobody is signed in: the sign-in screen is already up.
+ *   "old_server"  a server older than 1.20 answered: the banner is already up.
+ *   "reload"      the session changed under this tab: the Reload message is up.
+ *   "password"    a password must be chosen first: that form is up.
+ * A 403 for a page or an action the login doesn't include, like every other
+ * refusal, is thrown in the server's own words for the caller to show.
  */
 async function fetchJson(url, options = {}) {
   const headers = { ...(options.headers || {}) };
-  const key = accessKey();
-  if (key) headers["x-dashboard-key"] = key;
   if (options.body) headers["Content-Type"] = "application/json";
-  const isWrite = (options.method || "GET").toUpperCase() !== "GET";
-  if (isWrite) {
+  const method = (options.method || "GET").toUpperCase();
+  if (method !== "GET") {
     if (releaseState.banner) throw new Error(releaseState.banner.refusal);
     headers["x-ui-version"] = UI_VERSION;
+    if (csrfToken) headers["x-csrf-token"] = csrfToken;
   }
   const res = await fetch(url, { ...options, headers });
-  if (res.status === 401) {
-    keyOverlay.hidden = false;
-    keyInput.focus();
-    throw new Error("Dashboard access key required.");
-  }
   const data = await res.json().catch(() => ({}));
+  if (res.ok) return data;
+
+  const refusal = (message, kind = null) =>
+    Object.assign(new Error(message), { status: res.status, body: data, kind });
+  const unauthorised = TYPED_SECRET_POSTS.has(`${method} ${url}`) ? null : unauthorisedKind(res.status, data, url);
+  if (unauthorised === "sign_in") {
+    showSignIn(data.reason);
+    throw refusal(data.error || "Please sign in.", unauthorised);
+  }
+  if (unauthorised === "old_server") {
+    olderServerAnswered();
+    throw refusal(releaseState.banner.refusal, unauthorised);
+  }
   if (res.status === 409 && data.release) {
     // The server's text always says "updated"; after a rollback the banner
     // says "changed back", and the alert should not contradict it.
     checkRelease(data.release);
-    throw new Error(releaseState.banner?.refusal ?? data.error);
+    throw refusal(releaseState.banner?.refusal ?? data.error);
   }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
-  return data;
+  if (res.status === 403 && data.reload) {
+    // Someone else has signed in on this browser since the page was drawn.
+    const message = data.error || "Your session has changed. Reload the page.";
+    showGateMessage(message);
+    throw refusal(message, "reload");
+  }
+  if (res.status === 403 && data.passwordChangeRequired) {
+    showPasswordForm(true, session?.user);
+    throw refusal(data.error || "Choose your password to carry on.", "password");
+  }
+  throw refusal(data.error || `Request failed (${res.status})`);
 }
 
-keyForm.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  saveKey(keyInput.value.trim());
+/* ---------- signing in and out (1.20) ---------- */
+
+/*
+ * What this browser remembers between visits. Storage can be switched off (a
+ * private window, a locked-down PC): a read then comes back empty and a write
+ * is dropped, and the page carries on without the convenience.
+ */
+function readStored(key) {
   try {
-    await fetchJson("/api/insights/sync/status");
-    keyOverlay.hidden = true;
-    keyError.hidden = true;
-    route();
-    pollSyncChip();
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStored(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // Nothing to remember in a browser that keeps nothing.
+  }
+}
+
+function forgetStored(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Nothing was kept, so there is nothing to forget.
+  }
+}
+
+/** Show one part of the sign-in screen; "" takes it down and shows the page. */
+function showGate(part) {
+  gateShows = part;
+  gate.hidden = part === "";
+  document.getElementById("gate-wait").hidden = part !== "wait";
+  signInForm.hidden = part !== "signin";
+  passwordForm.hidden = part !== "password";
+  document.getElementById("gate-message").hidden = part !== "message";
+}
+
+/** Fill or clear the red line on one of the two forms. */
+function setGateError(id, text) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+/*
+ * A refusal as a sentence. A request that never reached the server throws the
+ * browser's own TypeError, whose wording ("Failed to fetch") tells the person
+ * reading it nothing.
+ */
+function plainMessage(err) {
+  return err instanceof TypeError ? "Can't reach the dashboard. Check the connection and try again." : err.message;
+}
+
+/*
+ * Take the page off the screen: nobody is signed in, or this tab can no
+ * longer speak for whoever is.
+ *
+ * The access-key box it replaces left the page as it was behind a see-through
+ * backdrop, with any open drawer still working on top of it. On a shared PC
+ * that page is the last person's, so everything of theirs goes: the page
+ * itself, the drawers, the modal and any message still showing. Nothing is
+ * drawn again in this tab until a sign-in reloads it.
+ *
+ * Out of sight is not enough. Closing the drawer or the modal only hides it,
+ * and a tab can sit at the sign-in screen without reloading (the server ended
+ * the session, or an idle sign-out could not reach it). So what they last
+ * held is emptied too, with the name in the sidebar, the status chip's
+ * tooltip and anything typed into Change password: none of it is left in the
+ * page for the next person at the PC to find.
+ */
+function lockPage() {
+  session = null;
+  // Out of sight before anything else: whatever goes wrong below, the page is no longer showing.
+  document.body.classList.add("signed-out");
+  stopIdleWatch();
+  main.innerHTML = "";
+  closeDrawer();
+  closeModal();
+  for (const id of ["modal-body", "side-drawer-body"]) document.getElementById(id).innerHTML = "";
+  for (const id of ["modal-title", "side-drawer-title", "side-user-name", "session-note-text"])
+    document.getElementById(id).textContent = "";
+  document.getElementById("sync-chip").title = "";
+  passwordForm.reset();
+  if (helpDrawer) helpDrawer.hidden = true;
+  document.querySelector(".toast")?.remove();
+  document.getElementById("session-note").hidden = true;
+}
+
+/* Why the sign-in screen is showing, when the reason is worth saying. */
+const SIGNED_OUT_NOTE = {
+  idle: "Signed out after 15 minutes without activity.",
+  expired: "Your sign-in ran out. Sign in again to carry on.",
+  ended: "This login was signed out. Sign in again to carry on.",
+};
+
+/*
+ * The sign-in screen. `reason` is the server's: "idle", "expired" or "ended"
+ * for a session it ended, "none" when there was no session at all.
+ *
+ * Shown once. Every request still in flight when a session ends comes back
+ * 401, and each would otherwise put the cursor back in the name box while
+ * someone was typing their code.
+ */
+function showSignIn(reason) {
+  if (gateShows === "signin") return;
+  lockPage();
+  csrfToken = "";
+  // The next person must not open on the date the last one was looking at.
+  forgetStored("afAsAt");
+  // A tab that signed itself out for idleness has cleared the cookie, so the
+  // server says "none" after the reload; the browser remembers why instead.
+  const note = SIGNED_OUT_NOTE[reason] ?? (readStored("afSignOutNote") === "idle" ? SIGNED_OUT_NOTE.idle : "");
+  const noteEl = document.getElementById("signin-note");
+  noteEl.textContent = note;
+  noteEl.hidden = !note;
+  // Every time the form is shown it starts empty. Some browsers put back
+  // what was in a form before a reload, and the last admin's email, or their
+  // "30 days" tick, must not be waiting there for the next person.
+  signInForm.reset();
+  document.getElementById("signin-remember").checked = false;
+  // It opens on the form last signed in with on this browser, so an admin at
+  // their own desk is not sent to "Admin sign-in" first every time. Only the
+  // word "staff" or "admin" is kept, never who it was.
+  setSignInKind(readStored("afSignInKind"));
+  showGate("signin");
+  document.getElementById(signInKind === "admin" ? "signin-email" : "signin-name").focus();
+}
+
+function setSignInKind(kind) {
+  signInKind = kind === "admin" ? "admin" : "staff";
+  const admin = signInKind === "admin";
+  document.getElementById("signin-staff").hidden = admin;
+  document.getElementById("signin-admin").hidden = !admin;
+  document.getElementById("signin-title").textContent = admin ? "Admin sign-in" : "Sign in";
+  document.getElementById("signin-no-login").hidden = admin;
+  document.getElementById("signin-kind").textContent = admin ? "Sign in with a name and code" : "Admin sign-in";
+  setGateError("signin-error", "");
+}
+
+/*
+ * Something a sign-in cannot fix, with a Reload button: the dashboard was
+ * updated or changed back, another person signed in on this browser, or the
+ * dashboard could not be reached. The page comes off the screen for all of
+ * them: either there is no page yet, or it is no longer this tab's to show.
+ */
+function showGateMessage(text) {
+  document.getElementById("gate-message-text").textContent = text;
+  if (gateShows === "message") return;
+  lockPage();
+  showGate("message");
+  document.getElementById("gate-reload").focus();
+}
+
+/*
+ * "Choose your password". Forced when an admin signs in with a password
+ * someone else set (a new login, a reset, or the one in the server settings):
+ * the server answers nothing else until it is changed, so the form stands in
+ * for the page and its way out is Switch user. From Change password in the
+ * sidebar it is the same form over the open page, with Cancel.
+ */
+function showPasswordForm(forced, user) {
+  if (gateShows === "password") return;
+  if (forced) lockPage();
+  passwordForm.reset();
+  passwordForm.dataset.forced = forced ? "1" : "";
+  document.getElementById("password-email").value = user?.email ?? "";
+  document.getElementById("password-lede").textContent = forced
+    ? "Your password was set for you. Choose your own before you carry on; only you should know it."
+    : "Type the password you sign in with now, then the new one twice.";
+  document.getElementById("password-leave").textContent = forced ? "Switch user" : "Cancel";
+  setGateError("password-error", "");
+  showGate("password");
+  document.getElementById("password-current").focus();
+}
+
+/*
+ * Why the server refused a sign-in or a new password, said where it belongs.
+ *
+ * A page that is out of date gets the message with a Reload button, not a
+ * red line under the boxes: typing the code again would never work. So does a
+ * 401 from a server older than 1.20. That one cannot be told from "that
+ * doesn't match" by the answer itself, so the session route is asked: only an
+ * older server answers it without `needsSignIn` (session.js).
+ */
+async function showFormRefusal(err, errorId) {
+  // fetchJson has already put the Reload message up.
+  if (gateShows === "message") return;
+  if (err.body?.reload) return showGateMessage(err.message);
+  if (releaseState.banner) return showGateMessage(releaseState.banner.text);
+  if (err.status === 401 && (await serverIsOlder())) return showGateMessage(releaseState.banner.text);
+  setGateError(errorId, plainMessage(err));
+  // "Try again in N minutes" goes stale on a screen left open: take it down
+  // once the wait is over.
+  const wait = Number(err.body?.retryAfterSeconds);
+  if (wait > 0) {
+    const el = document.getElementById(errorId);
+    const shown = el.textContent;
+    setTimeout(() => {
+      if (el.textContent === shown) setGateError(errorId, "");
+    }, wait * 1000);
+  }
+}
+
+/*
+ * True when the server answering is older than 1.20; fetchJson raises the
+ * banner as it finds out.
+ *
+ * Marked `x-idle`, like a status poll with nobody at the desk: this runs after
+ * a refused sign-in, and must not count as activity for a session still on
+ * this browser. After an idle sign-out the server never heard of, that
+ * session is the last person's, and each mistyped code would otherwise keep
+ * it alive.
+ */
+async function serverIsOlder() {
+  try {
+    await fetchJson("/api/session", { headers: { "x-idle": "1" } });
   } catch (err) {
-    keyError.textContent = `Not accepted: ${err.message}`;
-    keyError.hidden = false;
+    return err.kind === "old_server";
+  }
+  return false;
+}
+
+document.getElementById("gate-reload")?.addEventListener("click", () => location.reload());
+
+document.getElementById("signin-kind")?.addEventListener("click", () => {
+  setSignInKind(signInKind === "admin" ? "staff" : "admin");
+  document.getElementById(signInKind === "admin" ? "signin-email" : "signin-name").focus();
+});
+
+// Only digits go in the code box. It shows dots, so a stray letter would
+// otherwise be a wrong code nobody could see.
+document.getElementById("signin-code")?.addEventListener("input", (e) => {
+  e.target.value = e.target.value.replace(/\D/g, "").slice(0, 4);
+});
+
+// Enter in the first box moves on to the second while that one is empty,
+// instead of sending half a sign-in.
+for (const [first, second] of [["signin-name", "signin-code"], ["signin-email", "signin-password"]]) {
+  document.getElementById(first)?.addEventListener("keydown", (e) => {
+    const next = document.getElementById(second);
+    if (e.key !== "Enter" || next.value) return;
+    e.preventDefault();
+    next.focus();
+  });
+}
+
+signInForm?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const value = (id) => document.getElementById(id).value;
+  const fields = {
+    name: value("signin-name"),
+    code: value("signin-code"),
+    email: value("signin-email"),
+    password: value("signin-password"),
+  };
+  const problem = signInProblem(signInKind, fields);
+  if (problem) {
+    setGateError("signin-error", problem.message);
+    document.getElementById(`signin-${problem.field}`).focus();
+    return;
+  }
+  // A page out of step with the dashboard would have its sign-in refused.
+  if (releaseState.banner) {
+    showGateMessage(releaseState.banner.text);
+    return;
+  }
+  const button = document.getElementById("signin-submit");
+  button.disabled = true;
+  button.textContent = "Signing in…";
+  setGateError("signin-error", "");
+  try {
+    const body = await fetchJson("/api/session", {
+      method: "POST",
+      body: JSON.stringify(
+        signInKind === "admin"
+          ? {
+              kind: "admin",
+              email: fields.email.trim(),
+              password: fields.password,
+              remember: document.getElementById("signin-remember").checked,
+            }
+          : { kind: "staff", name: fields.name.trim(), code: fields.code },
+      ),
+    });
+    signedIn(body);
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = "Sign in";
+    // A code or password that didn't match is typed again from scratch: it
+    // shows only as dots, so there is nothing to correct. Any other refusal
+    // (busy, no connection) keeps what was typed for another go.
+    const secret = document.getElementById(signInKind === "admin" ? "signin-password" : "signin-code");
+    if (err.status === 401) secret.value = "";
+    await showFormRefusal(err, "signin-error");
+    if (gateShows === "signin") secret.focus();
   }
 });
+
+passwordForm?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const current = document.getElementById("password-current").value;
+  const next = document.getElementById("password-next").value;
+  const repeat = document.getElementById("password-repeat").value;
+  const problem = !current
+    ? ["password-current", "Type your current password."]
+    : next.length < 12
+      ? ["password-next", "Use at least 12 characters for the new password."]
+      : next !== repeat
+        ? ["password-repeat", "The two new passwords don't match. Type the new one again."]
+        : null;
+  if (problem) {
+    setGateError("password-error", problem[1]);
+    document.getElementById(problem[0]).focus();
+    return;
+  }
+  const forced = passwordForm.dataset.forced === "1";
+  const button = document.getElementById("password-submit");
+  button.disabled = true;
+  setGateError("password-error", "");
+  try {
+    await fetchJson("/api/session/password", { method: "POST", body: JSON.stringify({ current, next }) });
+  } catch (err) {
+    button.disabled = false;
+    await showFormRefusal(err, "password-error");
+    return;
+  }
+  button.disabled = false;
+  // Forced: the page was never opened, here or in any other tab, so all of
+  // them start again now that the server will answer.
+  if (forced) return sessionChanged();
+  passwordForm.reset();
+  showGate("");
+  showToast("Your password is changed. Anywhere else this login was signed in has been signed out.");
+});
+
+document.getElementById("password-leave")?.addEventListener("click", (e) => {
+  if (passwordForm.dataset.forced === "1") switchUser(e.currentTarget);
+  else {
+    passwordForm.reset();
+    showGate("");
+  }
+});
+
+document.getElementById("switch-user")?.addEventListener("click", (e) => switchUser(e.currentTarget));
+document.getElementById("change-password")?.addEventListener("click", () => showPasswordForm(false, session?.user));
+document.getElementById("session-note-close")?.addEventListener("click", () => {
+  document.getElementById("session-note").hidden = true;
+});
+
+/*
+ * A sign-in worked. The page is not drawn from here: this tab, and every
+ * other tab open on the dashboard, starts again from nothing (sessionChanged),
+ * so no figure, drawer or cached list from before can sit under the new name.
+ *
+ * On a shared PC the person signing in is often not the last one. Then the
+ * view settings the last person left (the window, the cover unit, the
+ * minimum review's window) go too. The same person signing back in keeps
+ * them, and so does the first person to sign in on a browser that has no
+ * record of anyone: that is everybody's first sign-in after sign-ins arrived,
+ * and what the browser had saved until then is theirs.
+ *
+ * The address is not touched here. Whether this tab keeps it is decided
+ * after the reload, by whose page the tab last showed (keepOwnAddress), not
+ * by who last signed in on the browser: a link opened in a new tab is the
+ * link of whoever signs in to open it.
+ */
+function signedIn(body) {
+  const id = String(body?.user?.id ?? "");
+  const last = readStored("afLastUser");
+  if (last !== null && id !== last) {
+    for (const key of ["afWindowMonths", "afCoverUnit", "afMinWindow"]) forgetStored(key);
+  }
+  writeStored("afLastUser", id);
+  // Which form to open the sign-in screen on next time (showSignIn).
+  writeStored("afSignInKind", signInKind);
+  forgetStored("afSignOutNote");
+  try {
+    // Read once after the reload, to say what happened while they were away.
+    sessionStorage.setItem("afJustSignedIn", "1");
+    // Only this answer says how many wrong codes the sign-in just took off
+    // the count; the page drawn after the reload is not told again.
+    const forgiven = Math.floor(Number(body?.forgivenCodes));
+    if (Number.isFinite(forgiven) && forgiven > 0) sessionStorage.setItem("afForgivenCodes", forgiven);
+    else sessionStorage.removeItem("afForgivenCodes");
+  } catch {
+    // Without it the wrong-codes note is skipped; the Users page still shows the count.
+  }
+  sessionChanged();
+}
+
+/** The person on this browser changed: every tab reloads, this one first. */
+function sessionChanged() {
+  writeStored("afSessionChange", Date.now());
+  location.reload();
+}
+
+/*
+ * End the session on the server. True when this browser no longer holds one.
+ *
+ * Sent directly, not through fetchJson: the reload banner holds back every
+ * other write, but a sign-out must always go (the server never refuses one
+ * for coming from an older page). A 401 or 403 means the session this tab
+ * knew is already over or has been replaced; the reload that follows shows
+ * who, if anyone, is signed in now.
+ *
+ * Given up on after eight seconds. A PC just woken, or a connection that has
+ * stalled, can leave a request unanswered for minutes, and whoever is waiting
+ * on this (a person who pressed Switch user, or a page already locked for
+ * idleness) needs an answer sooner than that. Giving up counts as "not
+ * ended": the caller says so, or locks the page regardless.
+ */
+const SIGN_OUT_WAIT_MS = 8000;
+
+async function endSession(reason) {
+  const limit = new AbortController();
+  const giveUp = setTimeout(() => limit.abort(), SIGN_OUT_WAIT_MS);
+  try {
+    const res = await fetch(`/api/session?reason=${reason}`, {
+      method: "DELETE",
+      headers: { "x-ui-version": UI_VERSION, ...(csrfToken ? { "x-csrf-token": csrfToken } : {}) },
+      signal: limit.signal,
+    });
+    return res.ok || res.status === 401 || res.status === 403;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(giveUp);
+  }
+}
+
+/** Switch user: sign this person out everywhere on this browser and go back to the sign-in screen. */
+async function switchUser(button) {
+  if (button) button.disabled = true;
+  if (!(await endSession("switch"))) {
+    if (button) button.disabled = false;
+    sayStillSignedIn();
+    return;
+  }
+  forgetStored("afAsAt");
+  forgetStored("afSignOutNote");
+  sessionChanged();
+}
+
+/*
+ * Switch user could not reach the server. Said plainly, because someone
+ * walking away from a shared PC must know they are still signed in, and said
+ * in the page, not in a dialog. While a browser's own alert is up nothing
+ * else in the page runs, the idle clock included: the answer can come eight
+ * seconds after the press, to someone who has already left, and the page
+ * would then stay on screen behind the dialog for as long as nobody pressed
+ * OK. In the page, the idle sign-out still takes it down at the limit.
+ *
+ * With the page open it goes in the bar above it, ahead of a note still
+ * showing there (wrong codes tried on this login), and the bar is brought
+ * into view. On the forced Choose-your-password form there is no page, so it
+ * is that form's red line. Change password from the sidebar puts the same
+ * form over the open page, and the keyboard can still reach Switch user
+ * behind it: then it is said in both, since the bar cannot be seen until the
+ * form is closed. If the page was locked while the request was out, whatever
+ * locked it has already said why, and nothing is added.
+ */
+function sayStillSignedIn() {
+  const text = "You are still signed in: the dashboard couldn't be reached. Check the connection and try Switch user again.";
+  if (gateShows === "password") setGateError("password-error", text);
+  if (!session) return;
+  const bar = document.getElementById("session-note");
+  const line = document.getElementById("session-note-text");
+  const showing = bar.hidden ? "" : line.textContent;
+  if (!showing.includes(text)) line.textContent = showing ? `${text} ${showing}` : text;
+  bar.hidden = false;
+  bar.scrollIntoView({ block: "nearest" });
+}
+
+/*
+ * Idle sign-out (A1.4): a login left alone for its idle limit signs itself
+ * out, so a shared PC does not stay open under the last person's name. The
+ * sign-in screen says why (afSignOutNote, read by showSignIn).
+ *
+ * The page comes off the screen first, and only then is the server told.
+ * The other way round, a sign-out request that got no answer (a PC just
+ * woken, the Wi-Fi not back yet) left the last person's page up, with the
+ * warning gone and nothing left running that would ever take it down.
+ * lockPage keeps the write token, so the request still goes as theirs.
+ *
+ * If the server cannot be told, the page stays locked all the same. The
+ * server ends an idle session by its own clock a minute later, and nothing
+ * this tab sends from the sign-in screen keeps it alive. If the tab is
+ * reloaded while that session still answers, startSession finishes the
+ * sign-out instead of opening the page: the note stored here is how it knows.
+ */
+async function idleSignOut() {
+  lockPage();
+  showGate("wait");
+  writeStored("afSignOutNote", "idle");
+  const ended = await endSession("idle");
+  if (!ended) {
+    showSignIn("idle");
+    return;
+  }
+  forgetStored("afAsAt");
+  sessionChanged();
+}
+
+/* The person is here: a mouse, a key, a touch or a scroll, anywhere on the page. */
+const ACTIVITY_EVENTS = ["mousemove", "mousedown", "keydown", "touchstart", "scroll"];
+
+function noteActivity() {
+  const now = Date.now();
+  activity.lastInputAt = now;
+  // The other tabs share one idle clock with this one. Told at most every
+  // five seconds: a mouse crossing the page fires hundreds of these.
+  if (now - activity.lastStoredAt < 5000) return;
+  activity.lastStoredAt = now;
+  writeStored("afLastInput", now);
+}
+
+/*
+ * Start the idle clock for the session just opened. Opening the page counts
+ * as activity, and whatever afLastInput held from before this load is
+ * written over here: only what this tab or another reports from now on
+ * counts (the storage listener below, and checkIdle's own look).
+ *
+ * The activity listeners run for every session, since the status poll tells
+ * the server whether anyone has touched the page (pollSyncChip). The
+ * one-second check runs only for a session with an idle limit.
+ */
+function startIdleWatch() {
+  const now = Date.now();
+  Object.assign(activity, { lastInputAt: now, lastSharedAt: 0, lastStoredAt: now, lastPollAt: 0 });
+  writeStored("afLastInput", now);
+  for (const type of ACTIVITY_EVENTS) window.addEventListener(type, noteActivity, { capture: true, passive: true });
+  if (session.idleSeconds != null) activity.timer = setInterval(checkIdle, 1000);
+}
+
+function stopIdleWatch() {
+  clearInterval(activity.timer);
+  activity.timer = null;
+  for (const type of ACTIVITY_EVENTS) window.removeEventListener(type, noteActivity, { capture: true });
+  document.getElementById("idle-banner").hidden = true;
+}
+
+/*
+ * What the other tabs have seen is read from storage here as well as heard
+ * through the storage listener. A tab the browser put to sleep can wake and
+ * run this before the events it missed are delivered: going by those alone,
+ * it would sign out someone who has been working in another tab all along.
+ *
+ * The same goes for a change of person. Every sign-in and sign-out on this
+ * browser writes afSessionChange, and a tab that hears it reloads. One that
+ * slept through it still holds the session it opened with, which is over:
+ * left to run, it would count that session's idle time, leave the idle note
+ * and so have every tab sign out whoever is signed in now (an admin who had
+ * since signed in for 30 days, for one). So before anything else the stored
+ * value is compared with the one this page opened under (startSession). If
+ * it has moved, the page is no longer this tab's to judge: it comes off the
+ * screen and the tab starts again, as it would have on hearing the event.
+ */
+function checkIdle() {
+  if (!session) return;
+  if (readStored("afSessionChange") !== activity.changeSeen) {
+    lockPage();
+    showGate("wait");
+    location.reload();
+    return;
+  }
+  const stored = Number(readStored("afLastInput")) || 0;
+  const last = Math.max(activity.lastInputAt, activity.lastSharedAt, stored);
+  const state = idleState(Date.now(), last, session.idleSeconds);
+  document.getElementById("idle-banner").hidden = !state.warn;
+  if (state.signOut) idleSignOut();
+}
+
+window.addEventListener("storage", (e) => {
+  // Someone signed in or out in another tab: this page is no longer theirs to look at.
+  // Off the screen before the reload is asked for, as on pageshow: the reload's answer may be slow.
+  if (e.key === "afSessionChange") {
+    lockPage();
+    showGate("wait");
+    location.reload();
+    return;
+  }
+  if (e.key === "afLastInput") activity.lastSharedAt = Math.max(activity.lastSharedAt, Number(e.newValue) || 0);
+});
+
+// A tab in the background has its one-second check slowed or stopped. The
+// moment it is brought to the front it checks, so a page past its idle limit
+// is not left showing until the next tick comes round.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") checkIdle();
+});
+
+// Going Back to the dashboard from another page, a browser may put this page
+// on screen exactly as it was left, without loading it. It heard nothing while
+// it was away, so whoever is signed in now, that picture is from before.
+window.addEventListener("pageshow", (e) => {
+  if (!e.persisted) return;
+  // Off the screen before the reload is asked for: the reload's answer may be slow.
+  lockPage();
+  showGate("wait");
+  location.reload();
+});
+
+/*
+ * Said once, straight after signing in: wrong codes tried on this login.
+ *
+ * Two kinds. Ones still on the count were typed on another computer. Ones
+ * typed on this computer in the ten minutes before signing in are taken off
+ * the count by the right code, as the person's own slips, and the server says
+ * how many (`forgivenCodes`, in the answer to the sign-in only, carried across
+ * the reload by signedIn). On a shared PC those may have been a colleague
+ * guessing, so the person is told about them too.
+ */
+function showWrongCodesNote() {
+  let justSignedIn = false;
+  let forgiven = 0;
+  try {
+    justSignedIn = sessionStorage.getItem("afJustSignedIn") === "1";
+    forgiven = Math.floor(Number(sessionStorage.getItem("afForgivenCodes")));
+    sessionStorage.removeItem("afJustSignedIn");
+    sessionStorage.removeItem("afForgivenCodes");
+  } catch {
+    // No session storage: the note is skipped.
+  }
+  if (!justSignedIn) return;
+  const said = [];
+  const n = Number(session.wrongCodes) || 0;
+  if (n > 0)
+    said.push(`${n} wrong code${n === 1 ? " has" : "s have"} been tried on your login from another computer, or on this one more than ten minutes ago. If that wasn't you, tell an admin.`);
+  if (Number.isFinite(forgiven) && forgiven > 0)
+    said.push(
+      `${forgiven} wrong code${forgiven === 1 ? " was" : "s were"} typed for your login on this computer just before you signed in. If that wasn't you, tell an admin.`,
+    );
+  if (!said.length) return;
+  document.getElementById("session-note-text").textContent = said.join(" ");
+  document.getElementById("session-note").hidden = false;
+}
+
+/*
+ * A tab's address belongs to whoever's page the tab last drew. When someone
+ * else signs in, every open tab reloads where it stood, the one the form was
+ * sent from included: on a counter PC, the last person's list with their
+ * search and filters, under the new person's name. So each tab keeps the id
+ * of the login it last opened for (afTabUser, which lasts as long as the
+ * tab), and opening for a different one starts from that person's own
+ * landing page. A tab that has opened for nobody yet keeps its address,
+ * whoever was last on this browser: that is a bookmark, or a link someone
+ * was sent. This is the only place a sign-in drops an address.
+ */
+function keepOwnAddress(id) {
+  try {
+    const last = sessionStorage.getItem("afTabUser");
+    if (last !== null && last !== id) history.replaceState({}, "", location.pathname);
+    sessionStorage.setItem("afTabUser", id);
+  } catch {
+    // No session storage: the address stays as it is.
+  }
+}
+
+/* Draw the page for the person who is signed in: their links, their name, their landing page. */
+function openPage(body) {
+  session = body;
+  csrfToken = body.csrf;
+  keepOwnAddress(String(body.user.id));
+  for (const a of nav.querySelectorAll("a")) a.hidden = !navVisible(a.dataset.route, session.can);
+  document.getElementById("console-link").hidden = !userCan("admin");
+  document.getElementById("side-user-name").textContent = session.user.name;
+  document.getElementById("change-password").hidden = !userCan("admin");
+  document.getElementById("side-user").hidden = false;
+  document.body.classList.remove("signed-out");
+  showGate("");
+  startIdleWatch();
+  showWrongCodesNote();
+  route();
+  pollSyncChip();
+}
+
+/*
+ * Find out who is signed in, then show the sign-in screen or the page (1.20).
+ *
+ * Called once at boot. Until it has an answer route() and pollSyncChip()
+ * return at once, so no figure is fetched for someone who has not signed in
+ * and no page is drawn for the wrong person.
+ *
+ * Called again by the minute tick while the "changed back" banner an older
+ * server caused is up (olderServerAnswered): a 200 or a "please sign in" can
+ * only come from 1.20, and takes that banner down.
+ *
+ * One case opens nothing although someone is signed in. This browser signed
+ * its last person out for idleness (afSignOutNote says so until the next
+ * sign-in), but the server could not be reached, so the cookie and the
+ * session lasted a little longer: a reload in that time would open their
+ * page for whoever is at the PC now. The question is then asked marked
+ * `x-idle`, so that asking does not itself keep the session alive, and a
+ * session that still answers is signed out here before the sign-in screen
+ * is shown.
+ *
+ * What afSessionChange holds is kept from before the question is asked
+ * (activity.changeSeen): whoever the answer names was signed in then, and
+ * checkIdle takes any later change as the end of this page.
+ */
+async function startSession() {
+  const afterIdle = !session && readStored("afSignOutNote") === "idle";
+  if (!session) activity.changeSeen = readStored("afSessionChange");
+  let body;
+  try {
+    body = await fetchJson("/api/session", afterIdle ? { headers: { "x-idle": "1" } } : {});
+  } catch (err) {
+    // "sign_in": fetchJson has put the sign-in screen up, and only 1.20 says that.
+    if (err.kind === "sign_in") olderServerGone();
+    // Before the page has opened there is nowhere else to say what went wrong.
+    else if (!session) showGateMessage(err.kind === "old_server" ? releaseState.banner.text : plainMessage(err));
+    return;
+  }
+  olderServerGone();
+  // The page was already open: this was only the check after an older server answered.
+  if (session) return;
+  // A 200 that is not the session (something between the browser and the
+  // dashboard answering in its place) must not leave the Loading line up for ever.
+  if (!body.user || !body.can) {
+    showGateMessage("The dashboard didn't answer as expected. Reload the page.");
+    return;
+  }
+  // Read again: someone may have signed in from another tab while this was asking.
+  if (afterIdle && readStored("afSignOutNote") === "idle") {
+    csrfToken = body.csrf;
+    await endSession("idle");
+    showSignIn("idle");
+    return;
+  }
+  if (body.mustChangePassword) {
+    csrfToken = body.csrf;
+    showPasswordForm(true, body.user);
+    return;
+  }
+  openPage(body);
+}
 
 /* ---------- help drawer ---------- */
 
@@ -1332,9 +2144,10 @@ function openWhatsNew() {
  * is the build this JS came from. A poll that lands on the old instance during
  * a deploy cutover reports another version and must not set it, or the tab
  * would later see "its" version on a different commit and ask for a reload
- * it doesn't need.
+ * it doesn't need. `olderServer` is set while the banner is up because a
+ * server older than 1.20 answered (olderServerAnswered).
  */
-const releaseState = { seenRelease: false, firstCommit: null, banner: null };
+const releaseState = { seenRelease: false, firstCommit: null, banner: null, olderServer: false };
 
 function renderVersionFooter() {
   const el = document.getElementById("side-version");
@@ -1354,17 +2167,47 @@ function checkRelease(release) {
     releaseState.firstCommit = release.commit;
     renderVersionFooter();
   }
+  // Only 1.20 or later reaches here with an answer; what it reports decides the banner now.
+  releaseState.olderServer = false;
   releaseState.banner = releaseBanner(release, {
     version: UI_VERSION,
     known: RELEASES.map((r) => r.version),
     firstCommit: releaseState.firstCommit,
     seenRelease: releaseState.seenRelease,
   });
+  paintReleaseBanner();
+}
+
+/** Show or hide the reload banner to match releaseState.banner. */
+function paintReleaseBanner() {
   const bar = document.getElementById("release-banner");
   if (!bar) return;
   bar.hidden = !releaseState.banner;
   const text = document.getElementById("release-banner-text");
   if (text) text.textContent = releaseState.banner?.text ?? "";
+}
+
+/*
+ * A server older than 1.20 answered (session.js, "old_server"): the dashboard
+ * was rolled back, or this request landed on the old instance while a deploy
+ * was cutting over. That server wants the access key and knows nothing of
+ * sign-ins, so the sign-in screen would be a dead end. The "changed back"
+ * banner goes up instead, exactly as if a poll had reported the rollback, and
+ * with it up no write is sent. startSession() asks again each minute and
+ * takes it down when 1.20 answers.
+ */
+function olderServerAnswered() {
+  releaseState.olderServer = true;
+  // No release reported, after one was: releaseBanner's "changed back" case.
+  releaseState.banner = releaseBanner(null, { seenRelease: true });
+  paintReleaseBanner();
+}
+
+function olderServerGone() {
+  if (!releaseState.olderServer) return;
+  releaseState.olderServer = false;
+  releaseState.banner = null;
+  paintReleaseBanner();
 }
 
 document.getElementById("release-reload")?.addEventListener("click", () => location.reload());
@@ -1400,8 +2243,30 @@ function onOrderCheckError(status) {
 }
 
 async function pollSyncChip() {
+  if (!session) return;
   try {
-    const status = await fetchJson("/api/insights/sync/status");
+    // The poll runs whether or not anyone is at the desk. `x-idle` tells the
+    // server so when nobody has touched the page since the last one, and the
+    // server then does not count it as activity: otherwise an open tab would
+    // keep its own session alive for ever.
+    //
+    // "Touched" takes in what another tab on this browser reported
+    // (afLastInput, as checkIdle reads it). The Connection console reports
+    // there too and has no poll of its own: an admin at work in it would
+    // otherwise be signed out by the server while this tab, behind it, went
+    // on saying nobody was here. A time later than this clock's own is not
+    // news of anyone (the clock was put back, or the value is not a time
+    // this dashboard wrote) and is left out, so it cannot hold a session open.
+    const sentAt = Date.now();
+    const elsewhere = Math.max(activity.lastSharedAt, Number(readStored("afLastInput")) || 0);
+    const lastInput = Math.max(activity.lastInputAt, elsewhere <= sentAt ? elsewhere : 0);
+    const quiet = lastInput <= activity.lastPollAt;
+    const status = await fetchJson("/api/insights/sync/status", quiet ? { headers: { "x-idle": "1" } } : {});
+    // Only now has the server heard that someone is here. Counted when the
+    // poll was sent, one that failed would use the news up: the next would
+    // say "nobody here", and the server would sign out a person the page
+    // had just told they could stay.
+    if (!quiet) activity.lastPollAt = Math.max(activity.lastPollAt, sentAt);
     checkRelease(status.release);
     const newest = (status.entities || [])
       .map((e) => e.last_synced_at)
@@ -1410,11 +2275,15 @@ async function pollSyncChip() {
       .pop();
     const below = onOrderBelowMyob(status);
     const checkError = onOrderCheckError(status);
+    // Why the check failed is for admins, like the Data & Sync page it is
+    // shown on. Anyone else is told only that it did not run (the server
+    // sends them the word "failed" in place of the error).
+    const admin = userCan("admin");
     const chip = document.getElementById("sync-chip");
     if (chip)
       chip.title = below.length
         ? `On order below MYOB: ${below.join(", ")}`
-        : checkError
+        : checkError && admin
           ? `On order check failed: ${checkError}`
           : "";
     if (status.running) {
@@ -1430,7 +2299,7 @@ async function pollSyncChip() {
       syncChipText.textContent = `On order below MYOB on ${below.length} item${below.length === 1 ? "" : "s"} — check again after the next sync`;
     } else if (checkError) {
       syncDot.className = "dot warn";
-      syncChipText.textContent = "On order check did not run — see Data & Sync";
+      syncChipText.textContent = admin ? "On order check did not run — see Data & Sync" : "On order check did not run";
     } else {
       const hours = (Date.now() - new Date(newest).getTime()) / 3600000;
       syncDot.className = hours > 26 ? "dot warn" : "dot ok";
@@ -1524,12 +2393,34 @@ function syncOrderSortUrl() {
   setTimeout(() => (suppressRoute = false), 0);
 }
 
+/*
+ * What a person sees in place of a page their login doesn't include (1.20):
+ * one plain sentence and the way to a page they do have. No request is made
+ * for it. The server would refuse the page's data anyway; this is so a typed
+ * or bookmarked address reads as "not yours" and not as an error. An address
+ * that is no page at all gets the same notice.
+ */
+function noPageHtml() {
+  const landing = landingRoute(session.can);
+  if (landing === "none") return '<div class="notice">No pages are turned on for your login yet. Ask an admin.</div>';
+  const label = nav.querySelector(`a[data-route="${landing}"]`)?.textContent ?? "your page";
+  return `<div class="notice">Your login doesn't include this page.
+    <a href="#/${landing}">Go to ${esc(label)}</a></div>`;
+}
+
+/** What the Users and Activity pages (users.js, activity.js) are given to work with. */
+function adminPageDeps() {
+  return { fetchJson, esc, session, toast: showToast, openModal, closeModal };
+}
+
 function route() {
-  const raw = location.hash.replace(/^#\//, "") || "overview";
+  // Nothing is drawn or fetched until the server has said who is signed in (startSession).
+  if (!session) return;
+  // A bare address opens the person's own landing page: Overview for an
+  // admin, as it always was; for anyone else the first page they have.
+  const raw = location.hash.replace(/^#\//, "") || landingRoute(session.can);
   const [path, query] = raw.split("?");
   const [view, arg] = path.split("/");
-  if (view === "inventory") applyInventoryQuery(query);
-  if (isOrderByItemRoute(view, arg)) applyOrderSortQuery(query);
   for (const a of nav.querySelectorAll("a")) {
     a.classList.toggle("active", a.dataset.route === view);
   }
@@ -1542,15 +2433,31 @@ function route() {
     purchasing: () => renderPurchasing(arg),
     counts: renderCounts,
     data: renderData,
+    users: async () => renderUsersPage(main, adminPageDeps()),
+    activity: async () => renderActivityPage(main, adminPageDeps()),
   };
   const bar = document.getElementById("controls");
+  if (!viewAllowed(view, session.can) || !views[view]) {
+    if (bar) bar.hidden = true;
+    main.innerHTML = noPageHtml();
+    return;
+  }
+  if (view === "inventory") applyInventoryQuery(query);
+  if (isOrderByItemRoute(view, arg)) applyOrderSortQuery(query);
   // The minimum stock review has its own 6/12/18-month choice and always
   // reads to today, so the shared controls would only contradict it.
   const ownsWindow = view === "purchasing" && arg === "minimums";
   if (bar) bar.hidden = !VIEWS_USING_WINDOW.has(view) || ownsWindow;
-  (views[view] || renderOverview)().catch((err) => {
-    main.innerHTML = `<div class="notice fail">${esc(err.message)}</div>
-      <p class="muted">If no data has been synced yet, open <a href="#/data">Data &amp; Sync</a> and run a full sync.</p>`;
+  views[view]().catch((err) => {
+    // The sign-in screen has taken the page over: there is nobody to tell.
+    if (!session) return;
+    // Only an admin can open Data & Sync, so only an admin is pointed at it.
+    main.innerHTML = `<div class="notice fail">${esc(err.message)}</div>${
+      userCan("admin")
+        ? `
+      <p class="muted">If no data has been synced yet, open <a href="#/data">Data &amp; Sync</a> and run a full sync.</p>`
+        : ""
+    }`;
   });
 }
 
@@ -1759,12 +2666,9 @@ function renderControlState() {
 }
 
 /** Banner shown on every view whose numbers are not "as at today". */
-/** Download URL for the as-at position, carrying the access key like other exports. */
+/** Download URL for the as-at position. A plain link, like the other exports: the session cookie goes with it. */
 function exportPositionUrl() {
-  const key = accessKey();
-  return `/api/insights/positions.csv?asAt=${encodeURIComponent(windowState.asAt)}${
-    key ? `&key=${encodeURIComponent(key)}` : ""
-  }`;
+  return `/api/insights/positions.csv?asAt=${encodeURIComponent(windowState.asAt)}`;
 }
 
 /**
@@ -1832,12 +2736,18 @@ async function renderOverview() {
   const k = data.kpis;
 
   if (!k.totalSkus) {
+    // Only an admin may start a sync (1.20): nobody else is shown a button the server would refuse.
+    const maySync = userCan("admin");
     main.innerHTML = `
       <div class="page-head"><div><h1>Overview</h1></div></div>
-      <div class="notice warn">No MYOB data synced yet. Run the first full sync to load Allied's
-      items, sales, purchases, builds and adjustments into the dashboard database.</div>
-      <button class="btn primary" id="first-sync">Run first full sync</button>`;
-    document.getElementById("first-sync").addEventListener("click", (e) =>
+      <div class="notice warn">No MYOB data synced yet. ${
+        maySync
+          ? `Run the first full sync to load Allied's
+      items, sales, purchases, builds and adjustments into the dashboard database.`
+          : "An admin needs to run the first full sync before there is anything to show here."
+      }</div>
+      ${maySync ? '<button class="btn primary" id="first-sync">Run first full sync</button>' : ""}`;
+    document.getElementById("first-sync")?.addEventListener("click", (e) =>
       startSync("full", e.currentTarget),
     );
     return;
@@ -2045,8 +2955,9 @@ async function renderInventory() {
     <div id="inv-table"><p class="loading">Loading items…</p></div>`;
 
   // Export what is on screen — the filtered view is the one they built.
+  // Admins only (1.20): the server gives items.csv to nobody else.
   const head = main.querySelector(".page-head");
-  if (head) {
+  if (head && userCan("admin")) {
     const actions = head.querySelector(".head-actions") ?? (() => {
       const el = document.createElement("div");
       el.className = "head-actions";
@@ -3233,7 +4144,9 @@ async function renderItem(uid) {
         <span class="f-value">${i.minLevel == null ? '<span class="muted">—</span>' : qty(i.minLevel)}</span>
         <span class="f-note">${
           i.minLevel == null
-            ? '<a href="#/purchasing/minimums">set under Purchasing &rarr;</a>'
+            ? userCan("purchasing")
+              ? '<a href="#/purchasing/minimums">set under Purchasing &rarr;</a>'
+              : "none set"
             : esc(i.minStock?.basis === "manual" ? "set by hand" : `${i.minStock?.windowMonths}-month × lead time`)
         }</span>
       </div>
@@ -3343,7 +4256,11 @@ async function renderItem(uid) {
                          the minimum stock level (${qty(i.minLevel)}, ${esc(minStockBasis(i.minStock)).toLowerCase()})
                          sits well above what current demand justifies
                          (${i.demand.weekly.toFixed(1)}/week, ${coverLabel(i.coverWeeks)} cover) — worth
-                         <a href="#/purchasing/minimums?q=${encodeURIComponent(i.number ?? "")}">reviewing the minimum</a>
+                         ${
+                           userCan("purchasing")
+                             ? `<a href="#/purchasing/minimums?q=${encodeURIComponent(i.number ?? "")}">reviewing the minimum</a>`
+                             : "reviewing the minimum"
+                         }
                          itself before ordering.</p>`
                       : ""
                   }
@@ -3438,10 +4355,14 @@ async function renderItem(uid) {
           Many per item, filterable from the Inventory page, and never written to MYOB.
           Tags are how a product gets reclassified without inventing a new item code.</p>
           <div id="item-tag-list"></div>
-          <div class="form-row">
+          ${
+            userCan("tags")
+              ? `<div class="form-row">
             <input type="text" id="item-tag-new" placeholder="Add a tag…" maxlength="60" />
             <button class="btn" id="item-tag-add" type="button">Add</button>
-          </div>
+          </div>`
+              : ""
+          }
         </section>
 
         <section class="panel" id="item-ledger">
@@ -3662,17 +4583,23 @@ function drawItemKit(body, d) {
             ? `Taken from Allied's own purchase bills — bought complete on ${bills} bill${bills === 1 ? "" : "s"}.`
             : `Taken from Allied's own purchase bills — never bought complete in two years.`
       }</p>
-      <div class="kit-forms">
-        ${[
-          ["made_here", "Made here", "Built from parts. No purchase order is raised for it."],
-          ["buy_allowed", "Bought complete", "A supplier sells it ready-made."],
-        ].map(([v, lab, note]) => `
+      ${
+        // Changing it is an item edit (1.20). Without that permission the
+        // current form is shown as a label: the lit button was the only place
+        // it was ever stated.
+        userCan("item_edits")
+          ? `<div class="kit-forms">
+        ${KIT_FORM_CHOICES.map(([v, lab, note]) => `
           <button class="btn kit-form-btn ${d.form.form === v ? "primary" : ""}" data-form="${v}">
             ${lab}<span class="muted">${note}</span>
           </button>`).join("")}
         ${d.form.overridden ? '<button class="btn small" data-form="">Use what the bills say</button>' : ""}
       </div>
-      <p class="hint" id="kit-form-result"></p>`);
+      <p class="hint" id="kit-form-result"></p>`
+          : KIT_FORM_CHOICES.filter(([v]) => v === d.form.form)
+              .map(([v, lab, note]) => `<p><span class="badge ${(KIT_FORM_LABEL[v] ?? ["", "idle"])[1]}">${lab}</span> <span class="muted">${note}</span></p>`)
+              .join("")
+      }`);
   }
 
   body.innerHTML = out.join("");
@@ -3698,7 +4625,7 @@ function wireKitForm(body) {
       try {
         await fetchJson(`/api/insights/kits/${encodeURIComponent(uid)}/form`, {
           method: form ? "POST" : "DELETE",
-          ...(form ? { body: JSON.stringify({ form, decidedBy: "Allied" }) } : {}),
+          ...(form ? { body: JSON.stringify({ form }) } : {}),
         });
         result.textContent = "Recalculating…";
         const fresh = await fetchJson(withWindow(`/api/insights/kits/${encodeURIComponent(uid)}`));
@@ -3728,6 +4655,12 @@ async function loadItemSuppliers(uid) {
   try {
     const d = await fetchJson(`/api/insights/items/${encodeURIComponent(uid)}/suppliers`);
     const canAdd = d.history.filter((h) => !h.already_assigned);
+    // Changing an item's suppliers is an item edit (1.20). Without that
+    // permission the panel is the same list with nothing to press: no
+    // reference box, no Make preferred, Remove, No supplier, Undo or Add, and
+    // the supplier picker (and its /supplier-options request) is left out.
+    // Read on every draw: the panel redraws itself after each save.
+    const mayEdit = userCan("item_edits");
 
     const ruled = Boolean(d.item.ruled_no_supplier);
     // Read by the Undo confirm, which names what is being lifted and what returns.
@@ -3748,8 +4681,12 @@ async function loadItemSuppliers(uid) {
                }${d.item.no_supplier_reason ? ` — ${esc(d.item.no_supplier_reason)}` : ""}.
                It sits under "No known supplier" on the Order list, and MYOB's supplier and purchase history
                are ignored for it.${d.assigned.length ? " The suppliers below are kept on file but not used." : ""}
-               ${d.item.prior_preferred_name ? ` Undo makes <strong>${esc(d.item.prior_preferred_name)}</strong> preferred again.` : ""}
-               <button class="btn small" id="isup-unrule" type="button">Undo</button>
+               ${
+                 mayEdit
+                   ? `${d.item.prior_preferred_name ? ` Undo makes <strong>${esc(d.item.prior_preferred_name)}</strong> preferred again.` : ""}
+               <button class="btn small" id="isup-unrule" type="button">Undo</button>`
+                   : ""
+               }
              </div>`
           : ""
       }
@@ -3757,7 +4694,7 @@ async function loadItemSuppliers(uid) {
       ${
         d.assigned.length
           ? `<div class="table-wrap"><table>
-              <thead><tr><th>Supplier</th><th>Region</th><th>Their item no</th><th>Preferred</th><th></th></tr></thead>
+              <thead><tr><th>Supplier</th><th>Region</th><th>Their item no</th><th>Preferred</th>${mayEdit ? "<th></th>" : ""}</tr></thead>
               <tbody>${d.assigned
                 .map(
                   (a) => `<tr data-supplier="${esc(a.supplier_uid)}">
@@ -3765,13 +4702,21 @@ async function loadItemSuppliers(uid) {
                       ${a.is_active === false ? '<span class="badge warn">Inactive</span>' : ""}
                       ${a.notes ? `<br /><span class="muted">${esc(a.notes)}</span>` : ""}</td>
                     <td>${regionChip(a.region, a.region_source) || '<span class="muted">—</span>'}</td>
-                    <td><input class="isup-ref" type="text" placeholder="—" value="${esc(a.supplier_item_number ?? "")}" /></td>
+                    <td>${
+                      mayEdit
+                        ? `<input class="isup-ref" type="text" placeholder="—" value="${esc(a.supplier_item_number ?? "")}" />`
+                        : a.supplier_item_number
+                          ? esc(a.supplier_item_number)
+                          : '<span class="muted">—</span>'
+                    }</td>
                     <td>${
                       a.is_preferred
                         ? '<span class="badge ok">Preferred</span>'
-                        : '<button class="btn small isup-prefer">Make preferred</button>'
+                        : mayEdit
+                          ? '<button class="btn small isup-prefer">Make preferred</button>'
+                          : ""
                     }</td>
-                    <td><button class="btn small isup-remove" title="Remove this supplier from the item">Remove</button></td>
+                    ${mayEdit ? '<td><button class="btn small isup-remove" title="Remove this supplier from the item">Remove</button></td>' : ""}
                   </tr>`,
                 )
                 .join("")}</tbody>
@@ -3784,7 +4729,7 @@ async function loadItemSuppliers(uid) {
       }
 
       ${
-        ruled
+        ruled || !mayEdit
           ? ""
           : `<p class="hint isup-none-row">Nobody supplies this item?
                <button class="btn small" id="isup-rule-none" type="button">No supplier</button>
@@ -3792,20 +4737,24 @@ async function loadItemSuppliers(uid) {
                or whoever billed the item last.</p>`
       }
 
-      <h3 class="sub-h">Add a supplier</h3>
+      ${
+        mayEdit
+          ? `<h3 class="sub-h">Add a supplier</h3>
       <div class="toolbar">
         <input type="search" id="isup-search" placeholder="Type to find a supplier…" autocomplete="off" />
         <label class="isup-check"><input type="checkbox" id="isup-preferred" /> add as preferred</label>
         <span class="muted" id="isup-msg"></span>
       </div>
-      <div class="picker" id="isup-list"><p class="loading">Loading suppliers…</p></div>
+      <div class="picker" id="isup-list"><p class="loading">Loading suppliers…</p></div>`
+          : ""
+      }
 
       ${
         canAdd.length
           ? `<h3 class="sub-h">Suppliers who have actually billed this item</h3>
-             <p class="hint">From MYOB purchase history — evidence of who really supplies it. Add with one click.</p>
+             <p class="hint">From MYOB purchase history — evidence of who really supplies it.${mayEdit ? " Add with one click." : ""}</p>
              <div class="table-wrap"><table>
-               <thead><tr><th>Supplier</th><th>Region</th><th class="num">Bills</th><th class="num">Qty</th><th class="num">Last price</th><th>Last bill</th><th></th></tr></thead>
+               <thead><tr><th>Supplier</th><th>Region</th><th class="num">Bills</th><th class="num">Qty</th><th class="num">Last price</th><th>Last bill</th>${mayEdit ? "<th></th>" : ""}</tr></thead>
                <tbody>${canAdd
                  .map(
                    (h) => `<tr>
@@ -3815,7 +4764,7 @@ async function loadItemSuppliers(uid) {
                      <td class="num">${qty(h.qty)}</td>
                      <td class="num">${price(h.last_unit_price)}</td>
                      <td>${dateFmt(h.last_date)}</td>
-                     <td><button class="btn small isup-quick" data-supplier="${esc(h.supplier_uid)}">Add</button></td>
+                     ${mayEdit ? `<td><button class="btn small isup-quick" data-supplier="${esc(h.supplier_uid)}">Add</button></td>` : ""}
                    </tr>`,
                  )
                  .join("")}</tbody>
@@ -3823,7 +4772,7 @@ async function loadItemSuppliers(uid) {
           : ""
       }`;
 
-    wireItemSupplierPanel(uid, panel);
+    if (mayEdit) wireItemSupplierPanel(uid, panel);
   } catch (err) {
     panel.innerHTML = `<h2>Suppliers for this product</h2>
       <p class="muted">Could not load suppliers: ${esc(err.message)}</p>`;
@@ -3879,7 +4828,7 @@ function wireItemSupplierPanel(uid, panel) {
   const ruling = async (ruled) => {
     await fetchJson(`/api/insights/items/${encodeURIComponent(uid)}/no-supplier`, {
       method: "POST",
-      body: JSON.stringify({ ruled, setBy: "dashboard" }),
+      body: JSON.stringify({ ruled }),
     });
     await loadItemSuppliers(uid);
   };
@@ -5095,18 +6044,35 @@ function summariseStats(stats) {
 
 /* ---------- boot ---------- */
 
-// Allow unlocking via URL: /dashboard?key=XXXX (key is stored, then removed
-// from the address bar so it isn't left visible or bookmarked by accident).
-const urlKey = new URLSearchParams(location.search).get("key");
-if (urlKey) {
-  saveKey(urlKey.trim());
-  history.replaceState({}, "", location.pathname + location.hash);
+// Up to 1.19 the dashboard could be unlocked by putting the access key in the
+// address, and a bookmark may still carry one. Nothing reads it any more: it
+// is taken out of the address so it isn't left on screen.
+const pageAddress = new URL(location.href);
+if (pageAddress.searchParams.has("key")) {
+  pageAddress.searchParams.delete("key");
+  history.replaceState({}, "", `${pageAddress.pathname}${pageAddress.search}${pageAddress.hash}`);
 }
 
+/*
+ * route() and pollSyncChip() both return at once here: nobody is known to be
+ * signed in yet. startSession() asks the server who is, then either shows the
+ * sign-in screen or calls the two of them again to draw the page (1.20).
+ */
 initWindowControls();
 route();
 pollSyncChip();
-setInterval(pollSyncChip, 60_000);
+setInterval(everyMinute, 60_000);
+startSession();
+
+/*
+ * The 60-second tick: the status poll, as always. While the "changed back"
+ * banner an older server caused is up, the session is asked for again first,
+ * so the banner comes down by itself once 1.20 is answering.
+ */
+async function everyMinute() {
+  if (releaseState.olderServer) await startSession();
+  pollSyncChip();
+}
 
 /* ================= Stock counts (P1) =================
  *
@@ -5140,7 +6106,8 @@ async function renderCounts() {
       <div>
         <h1>Stock counts</h1>
         <p class="page-sub">A physical count is the reference point every stock figure is built from.
-        Confirm the counts already in MYOB, or record one Allied has just done.</p>
+        Confirm the counts already in MYOB, or record one Allied has just done.
+        Direct entry: a count recorded here changes the stock figure at once, with no review.</p>
       </div>
     </div>
 
@@ -5168,7 +6135,7 @@ async function renderCounts() {
             <input type="date" id="count-date" value="${todayLocal()}" />
           </label>
           <label>Note (optional)
-            <input type="text" id="count-note" placeholder="Counted by…" />
+            <input type="text" id="count-note" placeholder="Note (optional)" />
           </label>
           <button class="btn primary" id="count-save" disabled>Record count</button>
           <p id="count-result" class="hint"></p>
@@ -5278,7 +6245,6 @@ function wireCountForm() {
           countedQty: Number(document.getElementById("count-qty").value),
           countDate: document.getElementById("count-date").value,
           note: document.getElementById("count-note").value || null,
-          enteredBy: "dashboard",
         }),
       });
       result.innerHTML = r.drift == null
@@ -5310,7 +6276,6 @@ function wireBulkCounts() {
       body: JSON.stringify({
         rows: parse(),
         countDate: document.getElementById("count-bulk-date").value,
-        enteredBy: "dashboard",
         dryRun,
       }),
     });
@@ -5345,7 +6310,7 @@ function wireStocktakeButtons() {
       try {
         await fetchJson(`/api/insights/stocktakes/${encodeURIComponent(tr.dataset.adj)}/confirm`, {
           method: "POST",
-          body: JSON.stringify({ isStocktake, confirmedBy: "dashboard" }),
+          body: JSON.stringify({ isStocktake }),
         });
         renderCounts();
       } catch (err) {
@@ -5569,12 +6534,19 @@ function showFacetNote() {
   });
 }
 
-/** Tag chips with removal, plus the add box. Re-rendered in place after edits. */
+/*
+ * Tag chips with removal, plus the add box. Re-rendered in place after edits.
+ *
+ * Adding and removing need the tags permission (1.20). Without it the chips
+ * still draw, as links to Inventory, with no × and no add box: renderItem
+ * leaves the box out of the page, so its absence must not stop the chips.
+ */
 function renderItemTags(uid, tags) {
   const list = document.getElementById("item-tag-list");
   const input = document.getElementById("item-tag-new");
   const add = document.getElementById("item-tag-add");
-  if (!list || !input || !add) return;
+  if (!list) return;
+  const mayEdit = userCan("tags");
 
   const draw = (current) => {
     list.innerHTML = current.length
@@ -5582,8 +6554,12 @@ function renderItemTags(uid, tags) {
           .map(
             (t) =>
               `<span class="tag-chip"><a href="#/inventory?tag=${encodeURIComponent(t)}"
-                 title="Show every item tagged #${esc(t)}">#${esc(t)}</a>
-               <button class="tag-x" data-tag="${esc(t)}" title="Remove this tag" type="button">×</button></span>`,
+                 title="Show every item tagged #${esc(t)}">#${esc(t)}</a>${
+                   mayEdit
+                     ? `
+               <button class="tag-x" data-tag="${esc(t)}" title="Remove this tag" type="button">×</button>`
+                     : ""
+                 }</span>`,
           )
           .join("")
       : '<p class="muted">No tags yet.</p>';
@@ -5605,6 +6581,7 @@ function renderItemTags(uid, tags) {
     );
   };
   draw([...tags]);
+  if (!mayEdit || !input || !add) return;
 
   const submit = async () => {
     const value = input.value.trim();
@@ -5730,10 +6707,7 @@ function purchasingTabs(active) {
 }
 
 function cartExportUrl() {
-  const key = accessKey();
-  return `/api/insights/cart.csv?asAt=${encodeURIComponent(windowState.asAt)}&windowMonths=${windowState.windowMonths}${
-    key ? `&key=${encodeURIComponent(key)}` : ""
-  }`;
+  return `/api/insights/cart.csv?asAt=${encodeURIComponent(windowState.asAt)}&windowMonths=${windowState.windowMonths}`;
 }
 
 /*
@@ -6242,10 +7216,13 @@ function byItemSupplierHtml(r) {
 
   const labels = s.options.map((o) => supplierOptionLabel(o, price));
   const current = labels[s.options.findIndex((o) => o.selected)] ?? "";
+  // "Add a supplier on the item page" (1.20): offered only to someone who can
+  // open item pages and change an item's suppliers there.
+  const offerAdd = s.single && userCan("inventory") && userCan("item_edits");
   const select = `<select class="obi-supplier-select" title="${esc(current)}" data-current="${esc(s.current ?? "")}"
       aria-label="Supplier for ${esc(r.number ?? "this item")}">${s.options
         .map((o, i) => `<option value="${esc(o.supplierUid)}" data-name="${esc(o.name ?? "")}"${o.selected ? " selected" : ""}>${esc(labels[i])}</option>`)
-        .join("")}${s.single ? '<option disabled value="">Add a supplier on the item page →</option>' : ""}</select>`;
+        .join("")}${offerAdd ? '<option disabled value="">Add a supplier on the item page →</option>' : ""}</select>`;
   let why = "";
   if (m.kind === "conflict") {
     // A struck preferred line is not a pick: say what happened, as By supplier's chip does.
@@ -6260,7 +7237,7 @@ function byItemSupplierHtml(r) {
   const chosen = r.lines[0]?.state === "selected"
     ? ' <span class="badge ok" title="Chosen supplier for this item">Chosen</span>'
     : "";
-  const add = s.single
+  const add = offerAdd
     ? `<br /><a class="obi-add-supplier" href="#/item/${esc(r.itemUid)}" title="Only one supplier is on file for this item">Add a supplier on the item page →</a>`
     : "";
   return `${select}${why}<br />${chosen}${chosen ? " " : ""}${compareBtn()}${add}`;
@@ -7592,14 +8569,11 @@ function inventoryCsvUrl() {
   if (invState.productType) p.set("productType", invState.productType);
   if (invState.productFinish) p.set("productFinish", invState.productFinish);
   if (invState.tag) p.set("tag", invState.tag);
-  const key = accessKey();
-  if (key) p.set("key", key);
   return `/api/insights/items.csv?${p}`;
 }
 
 function suppliersCsvUrl() {
-  const key = accessKey();
-  return `/api/insights/suppliers.csv${key ? `?key=${encodeURIComponent(key)}` : ""}`;
+  return "/api/insights/suppliers.csv";
 }
 
 /* ---------- modal ---------- */
@@ -7663,10 +8637,7 @@ function minStockParams(extra = {}) {
 }
 
 function minStockCsvUrl() {
-  const p = minStockParams();
-  const key = accessKey();
-  if (key) p.set("key", key);
-  return `/api/insights/min-stock.csv?${p}`;
+  return `/api/insights/min-stock.csv?${minStockParams()}`;
 }
 
 async function renderMinStockReview() {
@@ -7685,10 +8656,15 @@ async function renderMinStockReview() {
         figure is what the Below min tag, the risk score and the order list read — MYOB's minimum is shown for
         reference only. Nothing is written to MYOB.</p>
       </div>
-      <div class="head-actions">
+      ${
+        // Admins only (1.20): the server gives min-stock.csv to nobody else.
+        userCan("admin")
+          ? `<div class="head-actions">
         <a class="btn" id="min-export" href="${minStockCsvUrl()}" download
            title="Every item in this view with all three figures">Export this review</a>
-      </div>
+      </div>`
+          : ""
+      }
     </div>
     ${purchasingTabs("minimums")}
 

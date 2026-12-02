@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from "pg";
+import { currentActor } from "../auth/actor.js";
 import { release } from "../release.js";
 
 /**
@@ -133,7 +134,23 @@ export function stampDetail(detail: unknown): unknown {
  * tables to BACKUP_TABLES would mark every existing backup as broken, so the
  * bak_<date>_* copies in RELEASING.md cover them instead.
  */
-export type ChangeEntity = "item_supplier" | "cart" | "supplier_meta" | "item_lead_time" | "min_stock";
+export type ChangeEntity =
+  | "item_supplier"
+  | "cart"
+  | "supplier_meta"
+  | "item_lead_time"
+  | "min_stock"
+  // 1.20: sign-ins, logins, and the writes that left no record until now.
+  | "session"
+  | "user"
+  | "item_tag"
+  | "kit_form"
+  | "bom"
+  | "stock_count"
+  | "stocktake"
+  | "snapshot"
+  | "sync"
+  | "myob_connection";
 
 /** One supplier's lead time, region and notes, as stored; null when nothing is set. */
 export async function supplierMetaOf(db: Db, supplierUid: string): Promise<Record<string, unknown> | null> {
@@ -165,6 +182,32 @@ export async function minStockOf(db: Db, itemUids: string[]): Promise<Record<str
   return r.rows as Record<string, unknown>[];
 }
 
+/*
+ * Who made a change (1.20).
+ *
+ * Until 1.20 there was one shared key and no person behind a request, so
+ * `changed_by` was whatever the caller passed, in practice "dashboard". Now
+ * every request runs as the person signed in (auth/actor.ts), and the name is
+ * taken from there, here, in the one function every logged write goes through.
+ * A writer cannot forget to pass it, and nothing the browser sends can set it.
+ *
+ * The person's id goes into `detail.userId`: a name can be changed later, and
+ * the id is what Activity filters on. It goes in `detail`, never in `before`
+ * or `after`: the rollback script compares the supplier state as text, and one
+ * added key there would make every undo report "changed again since".
+ *
+ * With no actor (the sync, boot, the tests) a row is written exactly as before
+ * 1.20: the caller's `changedBy`, else "dashboard", and no `userId`.
+ */
+
+/**
+ * Pass as `changedBy` for a row that has no person behind it at all, such as
+ * a failed sign-in that named no login. `changed_by` is then stored as SQL
+ * NULL (Activity lists it as "Unknown") and no `userId` is added, whoever the
+ * request was running as. Plain null or undefined still mean "dashboard".
+ */
+export const NO_ACTOR: unique symbol = Symbol("no actor");
+
 export async function logChange(
   db: Db,
   entry: {
@@ -174,9 +217,16 @@ export async function logChange(
     before: unknown;
     after: unknown;
     detail?: unknown;
-    changedBy?: string | null;
+    changedBy?: string | null | typeof NO_ACTOR;
   },
 ): Promise<void> {
+  const actor = entry.changedBy === NO_ACTOR ? undefined : currentActor();
+  const changedBy = entry.changedBy === NO_ACTOR ? null : (actor?.name ?? entry.changedBy ?? "dashboard");
+  let detail = stampDetail(entry.detail);
+  // An actor with no id ("server settings") is a name only: there is no user to point at.
+  if (actor && actor.userId !== null && detail !== null && typeof detail === "object" && !Array.isArray(detail)) {
+    detail = { ...detail, userId: actor.userId };
+  }
   await db.query(
     `INSERT INTO platform_change_log (entity, item_uid, action, before, after, detail, changed_by)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -186,8 +236,8 @@ export async function logChange(
       entry.action,
       JSON.stringify(entry.before ?? null),
       JSON.stringify(entry.after ?? null),
-      JSON.stringify(stampDetail(entry.detail)),
-      entry.changedBy ?? "dashboard",
+      JSON.stringify(detail),
+      changedBy,
     ],
   );
 }

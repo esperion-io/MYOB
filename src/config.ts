@@ -5,6 +5,7 @@ import {
   MYOB_OFF_HERE,
   myobCredentialsUsable,
   syncIntervalHoursFor,
+  type Env,
 } from "./localGuard.js";
 
 /*
@@ -116,7 +117,13 @@ export const config = {
      * resolved in this zone instead.
      */
     businessTimeZone: optional("BUSINESS_TIMEZONE") || "Pacific/Auckland",
-    /** Optional shared access key protecting dashboard APIs. */
+    /**
+     * DASHBOARD_ACCESS_KEY, the shared key every browser held up to 1.19.
+     * From 1.20 it opens nothing: people sign in, and a request that still
+     * carries this key is a tab left open from 1.19, which is only told to
+     * reload (see legacyKey below). It keeps its value on Render all the
+     * same: 1.19 is wide open without it, so a rollback must find it set.
+     */
     dashboardAccessKey: optional("DASHBOARD_ACCESS_KEY"),
   },
 };
@@ -124,4 +131,97 @@ export const config = {
 /** Both MYOB credentials are set and usable: never off Render. */
 export function hasMyobCredentials(): boolean {
   return myobCredentialsUsable(process.env, onRender);
+}
+
+/*
+ * Sign-in settings (1.20).
+ *
+ * All four are read when asked for, never at import: this file is loaded by
+ * nearly everything, including the build's tests, which run with none of
+ * them set. Each takes the environment as an argument (defaulting to the real
+ * one) so its rule can be tested as a pure function. The two whose rule is
+ * stricter on Render take that as an argument too, defaulting to `onRender`,
+ * which was settled before .env was loaded: a .env file cannot claim to be
+ * Render, or not to be.
+ */
+
+/** Stands in for AUTH_SECRET off Render, so a development copy needs no setup. Protects nothing real. */
+const DEVELOPMENT_AUTH_SECRET = "development-only-auth-secret-not-used-on-render";
+
+/**
+ * AUTH_SECRET: the server-side secret mixed into every code and password
+ * hash and into the token that guards writes.
+ *
+ * On Render it must be set and at least 32 characters, or this throws: boot
+ * calls it, so the deploy fails and the previous release keeps serving,
+ * rather than every login being hashed with a secret anyone can read here.
+ * Off Render a missing one falls back to a fixed development value.
+ *
+ * It is never changed after first use: a different value makes every stored
+ * code and password wrong and signs nobody in.
+ */
+export function authSecret(env: Env = process.env, render: boolean = onRender): string {
+  const value = env.AUTH_SECRET?.trim();
+  if (!render) return value || DEVELOPMENT_AUTH_SECRET;
+  if (!value || value.length < 32) {
+    throw new Error(
+      "AUTH_SECRET must be set to at least 32 characters. Set it on the Render service (Environment), then redeploy.",
+    );
+  }
+  return value;
+}
+
+/**
+ * AUTH_SECRET_REPLACED=yes: the one way to say that AUTH_SECRET was changed
+ * on purpose.
+ *
+ * Boot keeps a fingerprint of the secret the logins were made with and
+ * compares it at every start (auth/bootstrap.ts). On Render a different
+ * secret stops the boot, so a mistyped value fails the deploy instead of
+ * quietly making every code and password wrong. Setting this to exactly
+ * "yes" for one boot accepts the new secret instead: every session is ended
+ * and every code and password must then be reset by an admin. Anything else,
+ * or nothing, means no.
+ */
+export function authSecretReplaced(env: Env = process.env): boolean {
+  return env.AUTH_SECRET_REPLACED?.trim() === "yes";
+}
+
+/**
+ * DASHBOARD_ACCESS_KEY as 1.20 reads it: the key of a tab left open from
+ * 1.19. A request carrying it gets no data and writes nothing; it is told the
+ * release has changed so the tab shows its Reload banner. Undefined when unset.
+ */
+export function legacyKey(env: Env = process.env): string | undefined {
+  return env.DASHBOARD_ACCESS_KEY?.trim() || undefined;
+}
+
+/**
+ * TOOLING_ACCESS_KEY: Esperion's release tooling (stage-check), read-only.
+ * Undefined means no tooling access.
+ *
+ * A value equal to the old shared key counts as unset: that key sits in
+ * every Allied browser, and the tooling key reads every figure. On Render it
+ * must also be 32 characters or more, so a short or copied value fails closed
+ * instead of becoming a second shared key.
+ */
+export function toolingKey(env: Env = process.env, render: boolean = onRender): string | undefined {
+  const value = env.TOOLING_ACCESS_KEY?.trim();
+  if (!value || value === legacyKey(env)) return undefined;
+  if (render && value.length < 32) return undefined;
+  return value;
+}
+
+/**
+ * The support login the server settings ask for, or null when
+ * BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD are not both set.
+ * BOOTSTRAP_ADMIN_NAME is optional. Values are trimmed and otherwise as
+ * given: whether the email and password are acceptable is for the code that
+ * creates the login to say (auth/bootstrap.ts). Never log the result.
+ */
+export function bootstrapAdmin(env: Env = process.env): { email: string; password: string; name: string } | null {
+  const email = env.BOOTSTRAP_ADMIN_EMAIL?.trim();
+  const password = env.BOOTSTRAP_ADMIN_PASSWORD?.trim();
+  if (!email || !password) return null;
+  return { email, password, name: env.BOOTSTRAP_ADMIN_NAME?.trim() || "Esperion support" };
 }
