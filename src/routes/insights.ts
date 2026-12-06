@@ -72,6 +72,7 @@ import {
   type MinStockFilters,
 } from "../insights/minStock.js";
 import { kitAvailability, kitDetail } from "../insights/kitPlan.js";
+import { locationIndex, locationItems, locationsList } from "../insights/locations.js";
 import { clearKitForm, invalidateKitGraph, isKitForm, setKitForm } from "../insights/kits.js";
 import {
   anchorCoverage,
@@ -323,6 +324,7 @@ insightsRouter.get("/items", can("inventory"), async (req, res) => {
         q: typeof req.query.q === "string" ? req.query.q : undefined,
         filter: typeof req.query.filter === "string" ? req.query.filter : undefined,
         region: typeof req.query.region === "string" ? req.query.region : undefined,
+        location: typeof req.query.location === "string" ? req.query.location : undefined,
         sort: typeof req.query.sort === "string" ? req.query.sort : undefined,
         dir: typeof req.query.dir === "string" ? req.query.dir : undefined,
         page: Number(req.query.page) || 1,
@@ -352,6 +354,7 @@ insightsRouter.get("/items/match", can("purchasing"), async (req, res) => {
         q: text("q"),
         filter: text("filter"),
         region: text("region"),
+        location: text("location"),
         productType: text("productType"),
         productFinish: text("productFinish"),
         tag: text("tag"),
@@ -796,6 +799,43 @@ insightsRouter.get("/positions.csv", can("overview"), async (req, res) => {
       .type("text/csv; charset=utf-8")
       .setHeader("Content-Disposition", `attachment; filename="${out.filename}"`)
       .send(out.csv);
+  } catch (err) {
+    send500(res, err);
+  }
+});
+
+/*
+ * Inventory by location (1.21, plan A2.4): MYOB's locations in walking order,
+ * with how many items each holds, and one location's (or one aisle's) items.
+ * Read only, from the mirror; nothing here calls MYOB (GET /api/inventory/
+ * locations is the admin console's live call, a different thing). Today's
+ * figures, as at the last sync, so no date or window applies.
+ */
+insightsRouter.get("/locations", can("inventory"), async (req, res) => {
+  if (!requireDb(res)) return;
+  try {
+    const aisle = typeof req.query.aisle === "string" && req.query.aisle ? req.query.aisle : undefined;
+    res.json(locationsList(await locationIndex(), { aisle }));
+  } catch (err) {
+    send500(res, err);
+  }
+});
+
+insightsRouter.get("/locations/items", can("inventory"), async (req, res) => {
+  if (!requireDb(res)) return;
+  try {
+    const location = typeof req.query.location === "string" && req.query.location ? req.query.location : undefined;
+    const aisle = typeof req.query.aisle === "string" && req.query.aisle ? req.query.aisle : undefined;
+    if (!location && !aisle) {
+      res.status(400).json({ error: "Name a location or an aisle." });
+      return;
+    }
+    const answer = locationItems(await locationIndex(), { location, aisle });
+    if (!answer.found) {
+      res.status(404).json({ error: location ? "No such location in MYOB's location list." : `No locations in aisle ${aisle}.` });
+      return;
+    }
+    res.json(answer);
   } catch (err) {
     send500(res, err);
   }
@@ -1323,6 +1363,7 @@ insightsRouter.get("/items.csv", can("admin"), async (req, res) => {
       q: typeof req.query.q === "string" ? req.query.q : undefined,
       filter: typeof req.query.filter === "string" ? req.query.filter : undefined,
       region: typeof req.query.region === "string" ? req.query.region : undefined,
+      location: typeof req.query.location === "string" ? req.query.location : undefined,
       sort: typeof req.query.sort === "string" ? req.query.sort : undefined,
       dir: typeof req.query.dir === "string" ? req.query.dir : undefined,
       productType: typeof req.query.productType === "string" ? req.query.productType : undefined,

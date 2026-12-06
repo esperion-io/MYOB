@@ -1,0 +1,63 @@
+{
+  "version": "1.21.0",
+  "stage": "Stage 23: Inventory by location",
+  "note": "1.21 adds MYOB's location figures beside what the dashboard already serves and moves no existing figure: every key 1.20 sent is sent unchanged, items.csv and every other CSV is identical, and the kit, overview, cart, suppliers and divergence captures must not differ at all. Added: on /items, each row's locationSummary (its default location, the other linked locations, and its quantity at a location the list is filtered to or searched by) and four top-level keys (location, searchLocation, locationChecks, locationsAsOf); on an item page, locations (MYOB's location rows by the linking rule, with the ledger's comparison under reconcile), movementGroups and movementDocuments (latest movements by whole documents, each line with its location), openOrders (the open sale-order lines with the location each picks from, and their totals) and sourcesAsAt. The 1.20 lists movements (60 lines) and commitments (20 orders) are left exactly as they were for a tab from before 1.21. On production the first sync after the deploy fills the line locations on sale orders, bills, builds and adjustments (older sale invoices at the next full sync, a separate step: RELEASING.md, Stage 23 deploy), so locations, movementGroups and openOrders change after that sync, as figures read from MYOB do; a capture taken right after the deploy, before that sync, shows them with every line location null. GET /api/insights/locations and /locations/items are new and are not captured in this release (main would answer 404 and fail the baseline).",
+  "reviewed": "Checked on 6 Dec 2026 (00:05 NZ) on the local copy (allied_dev, restored from the production download of 5 Dec 23:15 NZ, last sync in the copy 17:45 NZ) through the local preview on port 3112, GET only, back to back after the review fixes: main (1.20.0, 82a9723) as captures/20261206-main-82a9723 before the branch booted on the copy, then this tree with DASHBOARD_KEY=local-preview-key as captures/20261206-stage23-1.21.0. diff: 3,186 differences, 3,185 of them added keys (3,106 items[*].locationSummary, the four /items keys, and the five item-page keys on each of the 15 watched items) and sync-status.json release.version; with this list 3,186 allowed, 0 not allowed. Rollback case: main restarted on the same copy after 1.21 had booted and added its columns, captured as captures/20261206-main-82a9723-rollback: 0 differences against the first capture. Earlier the same day, before the review fixes: captures/20261205-*, the same result. Re-take the captures if the tree changes before the deploy. Re-checked on 6 Dec 2026 (21:34 NZ) after location names were added (the six locations MYOB names show by name, with defaultName, linked[].name and at.name under items[*].locationSummary, and search by a location's name): main (82a9723) as captures/20261206c-main-82a9723, then this tree as captures/20261206c-stage23-1.21.0, back to back on the same copy; diff with this list: 3,186 differences, 3,186 allowed, 0 not allowed. Against the earlier branch capture the only differences were the added name keys (3,106 defaultName, 2,530 linked[].name); main's own two captures that evening (20261206b, 20261206c) differ in nothing.",
+  "allow": [
+    {
+      "file": "sync-status.json",
+      "path": "release",
+      "why": "every deploy reports its own version (1.20.0 -> 1.21.0) and commit"
+    },
+    {
+      "file": "items.json",
+      "path": "items[*].locationSummary",
+      "why": "new (plan A2.3): each row's default location (code and, for the few locations MYOB names, defaultName), its other linked locations with their names and MYOB's quantity at each, and its quantity at the location filtered to or searched by; MYOB location figures, as at the last sync"
+    },
+    {
+      "file": "items.json",
+      "path": "location",
+      "why": "new (plan A2.3): the location the list was filtered to, echoed as filter is; null when none"
+    },
+    {
+      "file": "items.json",
+      "path": "searchLocation",
+      "why": "new (plan A2.3): the one location whose code or MYOB name the search is (a code first), with how many items are linked to it; null when none"
+    },
+    {
+      "file": "items.json",
+      "path": "locationChecks",
+      "why": "new (plan A2.5): how many items each location check finds over every item (default empty with stock elsewhere, stock but no default, below zero at a location)"
+    },
+    {
+      "file": "items.json",
+      "path": "locationsAsOf",
+      "why": "new (plan A2.7): when MYOB's item and location figures were last read"
+    },
+    {
+      "file": "*",
+      "path": "locations",
+      "why": "new on item pages (plan A2.1, A2.6, A2.7): MYOB's location rows by the linking rule, default first, and the ledger's comparison with MYOB's on hand and the dashboard's"
+    },
+    {
+      "file": "*",
+      "path": "movementGroups",
+      "why": "new on item pages (plan A2.2): latest movements by whole documents, each line with the location MYOB recorded on it; movements (1.20's 60 lines) is unchanged"
+    },
+    {
+      "file": "*",
+      "path": "movementDocuments",
+      "why": "new on item pages (plan A2.2): how many documents hold movements of the item up to the date, so the page can say how many it shows"
+    },
+    {
+      "file": "*",
+      "path": "openOrders",
+      "why": "new on item pages (plan A2.2): the open sale-order lines with the location each picks from, and their totals; commitments (1.20's 20 orders) is unchanged"
+    },
+    {
+      "file": "*",
+      "path": "sourcesAsAt",
+      "why": "new on item pages (plan A2.2, A2.7): when each source the page shows was last read from MYOB"
+    }
+  ]
+}

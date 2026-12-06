@@ -1656,3 +1656,63 @@ th.wrap-h { white-space: normal; min-width: 5rem; }
 @media (max-width: 720px) {
   .outlook.with-off { grid-template-columns: 1fr; }
 }
+
+/* ---------- 1.21: inventory by location ---------- */
+
+/* "1,000 on hand · 500 committed to order 12345 (from BC2) · free 500" */
+.stock-sentence { margin: 0.9rem 0 0.2rem; font-size: 0.92rem; }
+.stock-locations { margin-top: 0.6rem; }
+.loc-table td:first-child { white-space: nowrap; }
+.loc-table tfoot td { border-top: 1px solid var(--line, #ddd); color: var(--muted); }
+.loc-recon { margin: 0.6rem 0 0; font-size: 0.78rem; }
+.loc-recon .linkish { margin-left: 0.3rem; }
+.loc-code { font-weight: 600; }
+.loc-code.no-default { font-weight: 400; color: var(--muted); }
+/* The Locations page's "Also at": one location per line, each kept whole ("Default Primary Location: empty"). */
+.loc-elsewhere span { white-space: nowrap; }
+.loc-elsewhere .neg { color: var(--fail); }
+th.src-myob-h { box-shadow: inset 0 2px 0 var(--ink, #1f2a2e); }
+td.num.muted { color: var(--muted); }
+.loc-checks .chip-count { font-weight: 600; margin-left: 0.2rem; }
+.loc-checks .chip-btn.on { outline: 2px solid var(--brand); outline-offset: 1px; color: var(--brand-deep); }
+.check-inline { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.8rem; color: var(--muted); }
+
+/* A document's lines kept together: a split move reads as one move. */
+tbody.move-group.multi tr.move-head td { border-bottom: none; }
+tbody.move-group.multi tr.move-line td { border-top: none; padding-top: 0.1rem; padding-bottom: 0.1rem; font-size: 0.78rem; }
+tbody.move-group + tbody.move-group tr:first-child td { border-top: 1px solid var(--line, #e5e5e5); }
+
+.loc-list tr.aisle-head th { background: var(--panel-alt, #f6f5f2); text-align: left; font-size: 0.8rem; }
+.loc-list tr.aisle-head th.num { text-align: right; }
+.loc-group-head { font-size: 0.95rem; }
+.loc-group-head a { color: inherit; }
+
+.print-only { display: none; }
+/* .presets is display:flex, which beats the browser's own [hidden]: the location checks hide before 1.21. */
+.presets[hidden] { display: none; }
+
+/* Printing a location or an aisle (plan A2.4): the list, nothing around it. */
+@media print {
+  @page { size: A4; margin: 14mm 14mm 16mm 14mm; }
+  html { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  /* Badges keep their colour; the page itself prints on white. */
+  html, body, .app, .main-wrap, .main, .page-head { background: #fff !important; }
+  .side, .controls, .release-banner, .session-note, .idle-banner, .drawer, .modal-backdrop, .toast,
+  .toolbar, .presets, .pager, .head-actions, .crumbs, .btn, .no-print { display: none !important; }
+  .print-only { display: block !important; }
+  .app { display: block !important; }
+  .main-wrap, .main { padding: 0 !important; margin: 0 !important; }
+  .table-wrap { overflow: visible !important; }
+  .panel { box-shadow: none !important; border: none !important; padding: 0 !important; margin: 0 0 0.8rem !important; break-inside: auto; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  a { color: inherit !important; text-decoration: none !important; }
+  .print-head { display: flex !important; justify-content: space-between; gap: 1rem; font-size: 9pt; border-bottom: 1px solid #999; padding-bottom: 4pt; margin-bottom: 8pt; }
+  .page-head h1 { font-size: 15pt; margin: 0 0 2pt; }
+  .page-sub { font-size: 8.5pt; }
+  .loc-group-head { font-size: 11pt; margin: 6pt 0 2pt; }
+  table { font-size: 8.5pt; }
+}
+/* A line's location stays on one line; the memo beside it wraps instead. */
+tbody.move-group td:nth-child(5) { white-space: nowrap; }
+tbody.move-group tr.move-head td:nth-child(5) { white-space: normal; min-width: 9rem; }

@@ -23,6 +23,16 @@ import {
   type KitFacts,
   type KitRuleSummary,
 } from "./kits.js";
+import {
+  itemLocationsBlock,
+  linkedTo,
+  locationByCode,
+  locationIndex,
+  meetsCheck,
+  summaryForItem,
+  type LocationCheckKey,
+  type LocationIndex,
+} from "./locations.js";
 
 /**
  * Analytics over the mirrored MYOB data.
@@ -1268,6 +1278,8 @@ export interface ListParams extends Partial<DemandWindow> {
   all?: boolean;
   filter?: string;
   region?: string;
+  /** A location's uid (1.21, plan A2.3): only items linked to it, with their quantity there. */
+  location?: string;
   sort?: string;
   dir?: string;
   page?: number;
@@ -1347,7 +1359,7 @@ export async function snapshotState(asAt: string) {
 }
 
 /** What narrows a list of items: everything in ListParams but the order and the page. */
-export type ItemSelection = Pick<ListParams, "q" | "productType" | "productFinish" | "tag" | "region" | "filter">;
+export type ItemSelection = Pick<ListParams, "q" | "productType" | "productFinish" | "tag" | "region" | "location" | "filter">;
 
 /**
  * The items a view holds (1.15): the search, the facets, the region and then
@@ -1360,15 +1372,29 @@ export type ItemSelection = Pick<ListParams, "q" | "productType" | "productFinis
 export function selectItems(
   all: ItemComputed[],
   params: ItemSelection,
+  /*
+   * MYOB's location figures (1.21, plan A2.3 and A2.5), from locations.ts.
+   * Null when they could not be read: the search still finds text, and the
+   * location filter and the location checks list nothing.
+   */
+  locations: LocationIndex | null = null,
 ): { rows: ItemComputed[]; applied: string } {
   const q = params.q?.trim().toLowerCase();
   let rows = all;
 
   if (q) {
-    rows = rows.filter((r) =>
-      `${r.number ?? ""} ${r.name ?? ""} ${r.description ?? ""} ${r.supplierName ?? ""}`
-        .toLowerCase()
-        .includes(q),
+    // A search that is exactly a location's code (BC4), or its MYOB name
+    // ("Primary Location", code "location"), also finds every item linked to
+    // that location. Exactly, never part of a code: "B1" must not find
+    // everything in B1675…. Text matches still come back beside them. One
+    // location answers the search (locationByCode), the one the "At" column
+    // and the note name.
+    const searched = locations ? locationByCode(locations, q) : null;
+    rows = rows.filter(
+      (r) =>
+        `${r.number ?? ""} ${r.name ?? ""} ${r.description ?? ""} ${r.supplierName ?? ""}`
+          .toLowerCase()
+          .includes(q) || (searched != null && linkedTo(locations!, r.uid, searched.uid)),
     );
   }
 
@@ -1406,13 +1432,32 @@ export function selectItems(
         : rows.filter((r) => r.supplierRegion === params.region);
   }
 
-  return applyFilter(rows, params.filter);
+  // Items linked to one location by the linking rule (locations.ts).
+  if (params.location) {
+    const uid = params.location;
+    rows = locations ? rows.filter((r) => linkedTo(locations, r.uid, uid)) : [];
+  }
+
+  return applyFilter(rows, params.filter, locations);
+}
+
+/**
+ * MYOB's location figures for the Inventory table, or null when they could not
+ * be read: the table still loads, without them (1.21).
+ */
+async function locationsForList(): Promise<LocationIndex | null> {
+  try {
+    return await locationIndex();
+  } catch (err) {
+    console.error("Location figures could not be read:", err instanceof Error ? err.message : err);
+    return null;
+  }
 }
 
 export async function listItems(params: ListParams) {
   const win = resolveWindow(params);
-  const all = await computedItems(win);
-  const filtered = selectItems(all, params);
+  const [all, locations] = await Promise.all([computedItems(win), locationsForList()]);
+  const filtered = selectItems(all, params, locations);
   let rows = filtered.rows;
 
   const sortKey = params.sort && SORT_VALUES[params.sort] ? params.sort : "risk";
@@ -1444,6 +1489,7 @@ export async function listItems(params: ListParams) {
     : Math.min(Math.max(params.pageSize ?? 50, 10), 200);
   const page = params.all ? 1 : Math.max(params.page ?? 1, 1);
   const start = (page - 1) * pageSize;
+  const where = locationContext(locations, params);
 
   return {
     total: rows.length,
@@ -1460,7 +1506,35 @@ export async function listItems(params: ListParams) {
     // under 2 weeks out of 3,103 unfiltered).
     filter: filtered.applied,
     targetCoverWeeks: config.insights.targetCoverWeeks,
-    items: rows.slice(start, start + pageSize),
+    // Each row's linked locations (1.21): the default plus "+N more", and its
+    // quantity at the location filtered to or searched for. Copies: the rows
+    // are the shared item set.
+    items: rows.slice(start, start + pageSize).map((i) =>
+      locations ? { ...i, locationSummary: summaryForItem(locations, i.uid, where.atUid) } : i,
+    ),
+    // 1.21, additive. The location applied (echoed, as filter is), the one a
+    // search named by its code or name, and the three location checks' counts over
+    // every item, with when MYOB's figures were read.
+    ...where.echo,
+    locationChecks: locations ? locations.checkCounts : null,
+    locationsAsOf: locations?.asOf ?? null,
+  };
+}
+
+/** The location a list is filtered to, or searched by, for the rows' "at" quantity and the echo. */
+function locationContext(locations: LocationIndex | null, params: Pick<ListParams, "q" | "location">) {
+  const brief = (loc: { uid: string; code: string; name: string | null } | null | undefined) =>
+    loc ? { uid: loc.uid, code: loc.code, name: loc.name } : null;
+  const filtered = params.location ? brief(locations?.locations.get(params.location)) ?? null : null;
+  const searched = locations ? brief(locationByCode(locations, params.q)) : null;
+  return {
+    atUid: filtered?.uid ?? (params.location ? params.location : searched?.uid ?? null),
+    echo: {
+      location: params.location ? (filtered ?? { uid: params.location, code: null, name: null }) : null,
+      searchLocation: searched
+        ? { ...searched, linked: locations?.byLocation.get(searched.uid)?.length ?? 0 }
+        : null,
+    },
   };
 }
 
@@ -1474,7 +1548,8 @@ export async function listItems(params: ListParams) {
  */
 export async function matchItems(params: ItemSelection & Partial<DemandWindow>) {
   const win = resolveWindow(params);
-  const selected = selectItems(await computedItems(win), params);
+  const [all, locations] = await Promise.all([computedItems(win), locationsForList()]);
+  const selected = selectItems(all, params, locations);
   return {
     total: selected.rows.length,
     window: win,
@@ -1511,16 +1586,31 @@ export function coverUnderTwoWeeks(i: Pick<ItemComputed, "coverWeeks">): boolean
  * can hold an Overview tile's count to the list its click opens. An unknown
  * key lists everything: an older tab, or a bookmark, still opens a list.
  */
-export function filterItems(rows: ItemComputed[], filter: string | undefined): ItemComputed[] {
-  return applyFilter(rows, filter).rows;
+export function filterItems(
+  rows: ItemComputed[],
+  filter: string | undefined,
+  locations: LocationIndex | null = null,
+): ItemComputed[] {
+  return applyFilter(rows, filter, locations).rows;
 }
 
 /** filterItems, plus the key it applied: the one asked for, or "all" when unknown. */
 function applyFilter(
   rows: ItemComputed[],
   filter: string | undefined,
+  locations: LocationIndex | null = null,
 ): { rows: ItemComputed[]; applied: string } {
   switch (filter) {
+    // The location checks (1.21, plan A2.5), by locations.ts's one rule each,
+    // so a filter lists exactly the items its count counts. Nothing when
+    // MYOB's location figures could not be read.
+    case "default_empty":
+    case "no_default":
+    case "negative_location": {
+      const key: LocationCheckKey = filter;
+      rows = locations ? rows.filter((r) => meetsCheck(locations, r.uid, key)) : [];
+      break;
+    }
     case "attention":
       rows = rows.filter((r) => r.risk.score >= 25);
       break;
@@ -1937,6 +2027,96 @@ function computeBuildability(rows: BomTreeRow[], rootUid: string, exactDeep: num
   };
 }
 
+/** Lines of latest movements an item page shows, counted in whole documents (1.21). */
+export const MOVEMENT_LINES = 60;
+/** Open sale-order lines an item page lists; the totals cover all of them (1.21). */
+export const OPEN_ORDER_LINES = 50;
+
+/** The location MYOB recorded on a line: null when it recorded none ("location not recorded"). */
+export function lineLocation(r: { location_uid?: unknown; location_code?: unknown; location_name?: unknown }) {
+  if (r.location_uid == null) return null;
+  const known = r.location_code != null;
+  return {
+    uid: String(r.location_uid),
+    code: known ? String(r.location_code) : null,
+    name: r.location_name == null || r.location_name === "" ? null : String(r.location_name),
+    known,
+  };
+}
+
+export interface MovementGroup {
+  kind: string;
+  doc: string | null;
+  docUid: string;
+  date: string | null;
+  counterparty: string | null;
+  /** The document's lines for this item added up. */
+  net: number;
+  lines: { seq: number; delta: number; description: string | null; location: ReturnType<typeof lineLocation> }[];
+  /**
+   * A stock move between locations: an adjustment whose lines for this item
+   * go both ways, add up to nothing, and name where each line was, with the
+   * stock leaving one place for another (-5,000 BC4, +2,500 BC2, +2,500 BH5).
+   * `from` and `to` are the codes. Null otherwise, a re-costing included.
+   */
+  move: { from: string[]; to: string[] } | null;
+}
+
+/**
+ * One group per document, from lines in document order (the query's). Pure,
+ * exported for a test: never re-limits, so a group always has all its lines.
+ */
+export function groupMovements(lines: Record<string, unknown>[]): MovementGroup[] {
+  const groups: MovementGroup[] = [];
+  const byKey = new Map<string, MovementGroup>();
+  for (const l of lines) {
+    const key = `${l.kind}|${l.doc_uid}`;
+    let g = byKey.get(key);
+    if (!g) {
+      g = {
+        kind: String(l.kind),
+        doc: (l.doc as string | null) ?? null,
+        docUid: String(l.doc_uid),
+        date: l.date == null ? null : new Date(l.date as string).toISOString(),
+        counterparty: (l.counterparty as string | null) ?? null,
+        net: 0,
+        lines: [],
+        move: null,
+      };
+      byKey.set(key, g);
+      groups.push(g);
+    }
+    const delta = Number(l.delta);
+    g.net += delta;
+    g.lines.push({
+      seq: Number(l.seq),
+      delta,
+      description: (l.description as string | null) ?? null,
+      location: lineLocation(l),
+    });
+  }
+  for (const g of groups) {
+    g.net = Math.round(g.net * 1e6) / 1e6;
+    const out = g.lines.filter((l) => l.delta < 0);
+    const into = g.lines.filter((l) => l.delta > 0);
+    /*
+     * A move only when MYOB recorded where each line was and the stock left
+     * one place for another. Allied also post net-zero adjustments that only
+     * re-cost stock (out and back in at the same location, or with no
+     * location recorded); those are shown as their lines, never as a move.
+     */
+    const code = (l: MovementGroup["lines"][number]) => l.location?.code ?? null;
+    const known = g.lines.every((l) => code(l) != null);
+    if (g.kind === "adjustment" && out.length && into.length && Math.abs(g.net) < 0.0005 && known) {
+      const from = [...new Set(out.map((l) => code(l) as string))];
+      const to = [...new Set(into.map((l) => code(l) as string))];
+      const same = from.length === to.length && from.every((c) => to.includes(c));
+      if (!same) g.move = { from, to };
+    }
+  }
+  return groups;
+}
+
 export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
   await ensureInsightsSchema();
   const win = resolveWindow(opts);
@@ -1954,9 +2134,13 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
    */
   const item = (await computedItems(win)).find((i) => i.uid === uid);
   if (!item) return null;
+  // When the shared item set was worked out (1.21): a sync since then makes its
+  // on hand older than MYOB's location figures read below, so no difference is claimed.
+  const computedAt = itemsCache?.key === `${win.asAt}|${win.windowMonths}|${win.longMonths}` ? new Date(itemsCache.at).toISOString() : null;
   const chartMonths = Math.max(12, win.windowMonths);
 
-  const [monthly, movements, commitments, incoming, purchases, rels, freshness, potentialParents, schedule, promised] =
+  const [monthly, movements, commitments, incoming, purchases, rels, freshness, potentialParents, schedule, promised,
+    groupLines, openOrderLines, openOrderTotals, locations] =
     await Promise.all([
       // The bar chart ends at the selected date and spans at least a year, or
       // the whole window when that is wider — so the chart and the window
@@ -2092,6 +2276,89 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
       // as `incoming`, one row each, with their PO's expected date.
       openPoSchedule([uid]),
       promisedHistory(),
+      // Latest movements by document (1.21, plan A2.2), each line with the
+      // location MYOB recorded on it. Limited by whole documents, never by
+      // lines, so a split move (-5,000 BC4, +2,500 BC2, +2,500 BH5) is never
+      // shown with half its lines: documents are taken newest first while
+      // fewer than MOVEMENT_LINES lines are already in. `movements` above is
+      // left as 1.20 served it, for a tab from before 1.21.
+      pool.query(
+        `WITH m AS (
+           SELECT 'sale' AS kind, i.number AS doc, i.date, -l.qty::float8 AS delta,
+                  i.customer_name AS counterparty, l.description,
+                  i.uid AS doc_uid, l.idx AS seq, l.location_uid
+           FROM myob_sale_invoice_lines l JOIN myob_sale_invoices i ON i.uid = l.invoice_uid
+           WHERE l.item_uid = $1 AND i.date <= '${win.asAt}'::date
+           UNION ALL
+           SELECT 'purchase', b.number, b.date, l.qty::float8,
+                  b.supplier_name, l.description, b.uid, l.idx, l.location_uid
+           FROM myob_purchase_bill_lines l JOIN myob_purchase_bills b ON b.uid = l.bill_uid
+           WHERE l.item_uid = $1 AND b.date <= '${win.asAt}'::date
+           UNION ALL
+           SELECT 'build', b.number, b.date, bl.qty::float8, b.memo, NULL, b.uid, bl.idx, bl.location_uid
+           FROM myob_build_lines bl JOIN myob_builds b ON b.uid = bl.build_uid
+           WHERE bl.item_uid = $1 AND b.date <= '${win.asAt}'::date
+           UNION ALL
+           SELECT 'adjustment', a.number, a.date, al.qty::float8, a.memo, al.memo,
+                  a.uid, al.idx, al.location_uid
+           FROM myob_adjustment_lines al JOIN myob_adjustments a ON a.uid = al.adjustment_uid
+           WHERE al.item_uid = $1 AND a.date <= '${win.asAt}'::date
+         ),
+         docs AS (
+           SELECT kind, doc_uid, MAX(date) AS date, COUNT(*) AS n FROM m GROUP BY kind, doc_uid
+         ),
+         ranked AS (
+           SELECT kind, doc_uid,
+                  ROW_NUMBER() OVER w AS rank,
+                  COALESCE(SUM(n) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS lines_before,
+                  COUNT(*) OVER () AS documents
+           FROM docs
+           WINDOW w AS (ORDER BY date DESC NULLS LAST, kind, doc_uid)
+         )
+         SELECT m.kind, m.doc, m.date, m.delta, m.counterparty, m.description,
+                m.doc_uid, m.seq, m.location_uid,
+                loc.identifier AS location_code, loc.name AS location_name,
+                r.rank::int AS rank, r.documents::int AS documents
+         FROM m
+         JOIN ranked r ON r.kind = m.kind AND r.doc_uid = m.doc_uid
+         LEFT JOIN myob_locations loc ON loc.uid = m.location_uid
+         WHERE r.lines_before < ${MOVEMENT_LINES}
+         ORDER BY r.rank, m.seq`,
+        [uid],
+      ),
+      // The open orders holding the committed stock (1.21, plan A2.2), with
+      // the location each line picks from. Every open line, as Committed
+      // counts them today, up to OPEN_ORDER_LINES; the totals below are over
+      // all of them. `commitments` above is left as 1.20 served it.
+      pool.query(
+        `SELECT o.uid AS order_uid, o.number, o.date, o.promised_date, o.customer_name,
+                l.idx AS line, l.qty::float8 AS qty, l.location_uid,
+                loc.identifier AS location_code, loc.name AS location_name
+         FROM myob_sale_order_lines l JOIN myob_sale_orders o ON o.uid = l.order_uid
+         LEFT JOIN myob_locations loc ON loc.uid = l.location_uid
+         WHERE l.item_uid = $1 AND UPPER(COALESCE(o.status,'')) = 'OPEN'
+         ORDER BY o.date DESC NULLS LAST, o.number, l.idx
+         LIMIT ${OPEN_ORDER_LINES}`,
+        [uid],
+      ),
+      pool.query(
+        `SELECT COUNT(DISTINCT o.uid)::int AS orders, COUNT(*)::int AS lines,
+                COALESCE(SUM(l.qty), 0)::float8 AS qty
+         FROM myob_sale_order_lines l JOIN myob_sale_orders o ON o.uid = l.order_uid
+         WHERE l.item_uid = $1 AND UPPER(COALESCE(o.status,'')) = 'OPEN'`,
+        [uid],
+      ),
+      // Where the stock is (1.21, plan A2.1, A2.6): MYOB's location figures,
+      // read now, and the ledger's comparison with on hand. A failure costs
+      // the panel, never the page.
+      itemLocationsBlock(
+        uid,
+        { onHand: item.qtyOnHand, anchorDate: item.anchorDate, anchorSource: item.anchorSource, computedAt },
+        win.asAt,
+      ).catch((err: unknown) => {
+        console.error("Item locations could not be read:", err instanceof Error ? err.message : err);
+        return null;
+      }),
     ]);
 
   /*
@@ -2133,10 +2400,46 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
       }
     : null;
 
+  const asAtOf = (...entities: string[]) => {
+    const times = freshness.rows
+      .filter((r) => entities.includes(String(r.entity)) && r.last_synced_at != null)
+      .map((r) => new Date(r.last_synced_at).toISOString());
+    // The oldest of the sources a panel reads: nothing it shows is newer.
+    return times.length === entities.length ? times.sort()[0] : null;
+  };
+  const totals = openOrderTotals.rows[0] ?? { orders: 0, lines: 0, qty: 0 };
+
   return {
     item,
     monthlyDemand: monthly.rows,
     movements: movements.rows,
+    // 1.21, additive (plan A2.1, A2.2, A2.6, A2.7).
+    locations,
+    movementGroups: groupMovements(groupLines.rows),
+    movementDocuments: Number(groupLines.rows[0]?.documents ?? 0),
+    openOrders: {
+      rows: openOrderLines.rows.map((r) => ({
+        orderUid: r.order_uid,
+        number: r.number,
+        date: r.date,
+        promisedDate: r.promised_date,
+        customer: r.customer_name,
+        line: r.line,
+        qty: r.qty,
+        location: lineLocation(r),
+      })),
+      orders: Number(totals.orders),
+      lines: Number(totals.lines),
+      qty: Number(totals.qty),
+    },
+    // When each source was last read from MYOB: "as at" for each panel.
+    sourcesAsAt: {
+      locations: locations?.asOf ?? null,
+      openOrders: asAtOf("sale_orders"),
+      onOrder: asAtOf("purchase_orders"),
+      purchases: asAtOf("purchase_bills"),
+      movements: asAtOf("sale_invoices", "purchase_bills", "builds", "adjustments"),
+    },
     commitments: commitments.rows,
     incoming: incoming.rows,
     // 1.9, additive. `incoming` above is unchanged for tabs from before 1.9.

@@ -129,6 +129,30 @@ const DDL: string[] = [
     is_active BOOLEAN,
     synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  /*
+   * Inventory by location (1.21, plan A2.9): a location's notes and whether it
+   * can sell, from Inventory/Location. Allied write their descriptions there,
+   * in MYOB, so they live in one place. Filled by the next sync: the location
+   * list carries no high-water mark, so every sync fetches it whole.
+   */
+  `ALTER TABLE myob_locations ADD COLUMN IF NOT EXISTS can_sell BOOLEAN`,
+  `ALTER TABLE myob_locations ADD COLUMN IF NOT EXISTS notes TEXT`,
+  /*
+   * An item's default sell location (the picking location, M7) and default
+   * receive location, from the item record. `raw` already holds both for every
+   * synced item, so they are filled here, before the next sync. Touches only
+   * rows that disagree with `raw`: none once filled, and after a rollback to
+   * 1.20 and forward again (1.20's sync leaves these columns alone) it puts
+   * right whatever went stale in between.
+   */
+  `ALTER TABLE myob_items ADD COLUMN IF NOT EXISTS default_sell_location_uid TEXT`,
+  `ALTER TABLE myob_items ADD COLUMN IF NOT EXISTS default_receive_location_uid TEXT`,
+  `UPDATE myob_items SET
+     default_sell_location_uid = NULLIF(raw->'DefaultSellLocation'->>'UID', ''),
+     default_receive_location_uid = NULLIF(raw->'DefaultReceiveLocation'->>'UID', '')
+   WHERE raw IS NOT NULL
+     AND (default_sell_location_uid IS DISTINCT FROM NULLIF(raw->'DefaultSellLocation'->>'UID', '')
+          OR default_receive_location_uid IS DISTINCT FROM NULLIF(raw->'DefaultReceiveLocation'->>'UID', ''))`,
 
   `CREATE TABLE IF NOT EXISTS myob_suppliers (
     uid TEXT PRIMARY KEY,
@@ -274,6 +298,41 @@ const DDL: string[] = [
     memo TEXT,
     PRIMARY KEY (adjustment_uid, idx)
   )`,
+
+  /*
+   * Inventory by location (1.21, plan A2.9). All additive.
+   *
+   * The location MYOB recorded on each transaction line (`Lines[].Location`):
+   * which location an invoice was picked from, a bill received into, a build
+   * drew on, an adjustment moved. Sale-order lines say where an open order
+   * will pick from. The location list is `myob_locations`, joined by uid; a
+   * uid it doesn't hold is shown as "unknown location", never dropped. A line
+   * stored before this column existed holds null until the sync fetches its
+   * document again, and reads "location not recorded".
+   *
+   * Purchase-order lines are left out: nothing in A2 reads them.
+   */
+  `ALTER TABLE myob_sale_invoice_lines ADD COLUMN IF NOT EXISTS location_uid TEXT`,
+  `ALTER TABLE myob_sale_order_lines ADD COLUMN IF NOT EXISTS location_uid TEXT`,
+  `ALTER TABLE myob_purchase_bill_lines ADD COLUMN IF NOT EXISTS location_uid TEXT`,
+  `ALTER TABLE myob_build_lines ADD COLUMN IF NOT EXISTS location_uid TEXT`,
+  `ALTER TABLE myob_adjustment_lines ADD COLUMN IF NOT EXISTS location_uid TEXT`,
+  // The account an adjustment line posts to, and the adjustment as MYOB sent
+  // it: how Allied's own "journals to shift stock" look, for Part C.
+  `ALTER TABLE myob_adjustment_lines ADD COLUMN IF NOT EXISTS account_uid TEXT`,
+  `ALTER TABLE myob_adjustment_lines ADD COLUMN IF NOT EXISTS account_display_id TEXT`,
+  `ALTER TABLE myob_adjustments ADD COLUMN IF NOT EXISTS raw JSONB`,
+  /*
+   * How the history fills. Adjustments, bills and builds carry no
+   * LastModified high-water mark (MYOB sends none on them), so every sync
+   * fetches them whole and the first one after this release fills their
+   * lines; sale orders are fetched whole on every sync (1.16). Sale invoices
+   * are fetched incrementally, so an older invoice gets its location at the
+   * next full sync (Sync now → Full), as plan A2.9 has it. That is left to an
+   * admin on purpose: a full invoice fetch also runs the deleted-records check
+   * (1.16), which removes invoices MYOB has stopped sending and so moves
+   * demand, and that is announced, not slipped in with a release.
+   */
 
   /*
    * Records the sync removed because MYOB no longer sends them (1.16,

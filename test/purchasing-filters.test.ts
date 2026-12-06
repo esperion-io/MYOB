@@ -91,8 +91,9 @@ test("one selection behind Inventory's list and Purchasing's /items/match", () =
   // listItems and matchItems both select through selectItems; neither filters on its own.
   const list = queries.slice(queries.indexOf("export async function listItems("), queries.indexOf("export async function matchItems("));
   const match = queries.slice(queries.indexOf("export async function matchItems("), queries.indexOf("export function hasMinAboveZero("));
-  assert.match(list, /selectItems\(all, params\)/);
-  assert.match(match, /selectItems\(await computedItems\(win\), params\)/);
+  // With MYOB's location figures from 1.21 (the location filter and checks), read beside the items.
+  assert.match(list, /const \[all, locations\] = await Promise\.all\(\[computedItems\(win\), locationsForList\(\)\]\);\n  const filtered = selectItems\(all, params, locations\)/);
+  assert.match(match, /const \[all, locations\] = await Promise\.all\(\[computedItems\(win\), locationsForList\(\)\]\);\n  const selected = selectItems\(all, params, locations\)/);
   for (const body of [list, match]) assert.doesNotMatch(body, /applyFilter\(|\.filter\(\(r\) =>/);
   // A search, a facet and a filter together, in Inventory's order.
   const sel = selectItems(ITEMS, { q: "stain", productFinish: "STAINLESS STEEL", filter: "min_set" });
@@ -105,7 +106,7 @@ test("one selection behind Inventory's list and Purchasing's /items/match", () =
   const at = routes.indexOf('insightsRouter.get("/items/match"');
   assert.ok(at > 0 && at < routes.indexOf('insightsRouter.get("/items/:uid"'));
   const handler = routes.slice(at, routes.indexOf("});\n", at));
-  for (const k of ["q", "filter", "region", "productType", "productFinish", "tag"]) assert.match(handler, new RegExp(`${k}: text\\("${k}"\\)`));
+  for (const k of ["q", "filter", "region", "location", "productType", "productFinish", "tag"]) assert.match(handler, new RegExp(`${k}: text\\("${k}"\\)`));
   assert.match(handler, /\.\.\.windowParams\(req\)/);
 });
 
@@ -225,7 +226,9 @@ test("By item's rows wire their own Use preferred / Keep, and the bar survives a
 
 test("Inventory's min stock filters say so when the server ignores them", () => {
   assert.match(dashboard, /const MIN_ZERO_FILTERS = new Set\(\["min_zero", "min_set"\]\);/);
-  assert.match(dashboard, /\(MIN_ZERO_FILTERS\.has\(invState\.filter\) && data\.filter !== invState\.filter\);/);
+  assert.match(dashboard, /\(MIN_ZERO_FILTERS\.has\(invState\.filter\) && data\.filter !== invState\.filter\) \|\|/);
+  // And the location checks (1.21), the same way.
+  assert.match(dashboard, /\(LOCATION_CHECK_FILTERS\.has\(invState\.filter\) && data\.filter !== invState\.filter\);/);
 });
 
 function fnBodyOf(name: string): string {

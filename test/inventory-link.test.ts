@@ -90,9 +90,11 @@ test("cover_lt2 lists exactly what the Overview's Cover < 2 weeks counts", () =>
   // From 1.15 the search, facets, region and filter run in selectItems,
   // which listItems (and Purchasing's /items/match) select through.
   const select = queries.slice(queries.indexOf("export function selectItems("), queries.indexOf("export async function listItems("));
-  assert.match(select, /if \(params\.region\) \{[\s\S]*?\}\n\n  return applyFilter\(rows, params\.filter\);\n\}/);
+  // From 1.21 the location (one location's linked items) runs after the
+  // region, and the filter last, with MYOB's location figures for the checks.
+  assert.match(select, /if \(params\.region\) \{[\s\S]*?\}\n\n  \/\/ Items linked to one location[\s\S]*?if \(params\.location\) \{[\s\S]*?\}\n\n  return applyFilter\(rows, params\.filter, locations\);\n\}/);
   const list = queries.slice(queries.indexOf("export async function listItems("), queries.indexOf("export async function matchItems("));
-  assert.match(list, /const filtered = selectItems\(all, params\);\n  let rows = filtered\.rows;\n\n  const sortKey =/);
+  assert.match(list, /const filtered = selectItems\(all, params, locations\);\n  let rows = filtered\.rows;\n\n  const sortKey =/);
   // And says which filter it applied, which a 1.14 tab reads for cover_lt2.
   assert.match(list, /\n    filter: filtered\.applied,\n/);
   assert.match(queries, /    default:\n      return \{ rows, applied: "all" \};\n  \}\n  return \{ rows, applied: filter \};\n\}/);
@@ -139,9 +141,10 @@ test("a tile's address carries its filter and nothing a tab left behind", () => 
     const p = new URLSearchParams(hash.split("?")[1]);
     assert.deepEqual([...p.keys()], ["filter"]);
   }
-  const dirty = { q: "bolt", filter: "all", region: "China", sort: "value", dir: "asc", page: 4, productType: "BOLT", productFinish: "GALV", tag: "kits" };
+  const dirty = { q: "bolt", filter: "all", region: "China", sort: "value", dir: "asc", page: 4, productType: "BOLT", productFinish: "GALV", tag: "kits", location: "loc-bc4" };
   const state = { ...dirty, ...inv.overviewTileState("suggested") };
-  assert.deepEqual(state, { q: "", filter: "suggested", region: "", sort: "risk", dir: "", page: 1, productType: "", productFinish: "", tag: "" });
+  // A location left in the tab (1.21) is cleared like the rest.
+  assert.deepEqual(state, { q: "", filter: "suggested", region: "", sort: "risk", dir: "", page: 1, productType: "", productFinish: "", tag: "", location: "" });
   assert.deepEqual(inv.overviewTileState("suggested"), { ...inv.INVENTORY_DEFAULTS, filter: "suggested" });
   assert.equal(inv.overviewTileHash(""), "#/inventory");
 

@@ -67,6 +67,8 @@ test("each page needs one permission, and Stock counts, Data & Sync, Users and A
     overview: "overview",
     inventory: "inventory",
     item: "inventory",
+    // MYOB's locations (1.21): part of Inventory, with no tick of its own.
+    locations: "inventory",
     products: "products",
     suppliers: "suppliers",
     purchasing: "purchasing",
@@ -77,14 +79,15 @@ test("each page needs one permission, and Stock counts, Data & Sync, Users and A
   });
   assert.ok(Object.isFrozen(ses.VIEW_PERMISSION), "VIEW_PERMISSION can be changed at run time");
   for (const view of Object.keys(ses.VIEW_PERMISSION)) assert.equal(ses.viewAllowed(view, ADMIN), true, view);
-  // A new Staff or Warehouse login: Inventory and item pages, nothing else.
+  // A new Staff or Warehouse login: Inventory, item pages and (1.21) Locations, nothing else.
   const open = Object.keys(ses.VIEW_PERMISSION).filter((v) => ses.viewAllowed(v, STAFF));
-  assert.deepEqual(open, ["inventory", "item"]);
+  assert.deepEqual(open, ["inventory", "item", "locations"]);
   // Ticking every page still opens none of the admin four.
   const everyTick = can(...GRANTS);
   for (const view of ["counts", "data", "users", "activity"]) assert.equal(ses.viewAllowed(view, everyTick), false, view);
-  // An item page is Inventory's: Purchasing alone does not open it.
+  // An item page is Inventory's: Purchasing alone does not open it. Nor Locations.
   assert.equal(ses.viewAllowed("item", can("purchasing")), false);
+  assert.equal(ses.viewAllowed("locations", can("purchasing")), false);
 });
 
 test("an unknown page, a missing session or a half-true permission is a no", () => {
@@ -116,10 +119,10 @@ test("a bare address lands on Overview for an admin, else on the first page the 
 });
 
 test("the sidebar shows exactly the pages the login can open", () => {
-  const links = ["overview", "inventory", "products", "suppliers", "purchasing", "counts", "data", "users", "activity"];
+  const links = ["overview", "inventory", "locations", "products", "suppliers", "purchasing", "counts", "data", "users", "activity"];
   assert.deepEqual(links.filter((r) => ses.navVisible(r, ADMIN)), links);
-  assert.deepEqual(links.filter((r) => ses.navVisible(r, STAFF)), ["inventory"]);
-  assert.deepEqual(links.filter((r) => ses.navVisible(r, can("inventory", "purchasing", "tags"))), ["inventory", "purchasing"]);
+  assert.deepEqual(links.filter((r) => ses.navVisible(r, STAFF)), ["inventory", "locations"]);
+  assert.deepEqual(links.filter((r) => ses.navVisible(r, can("inventory", "purchasing", "tags"))), ["inventory", "locations", "purchasing"]);
   assert.deepEqual(links.filter((r) => ses.navVisible(r, null)), []);
   // dashboard.html has one link per page, and no link the helper doesn't know.
   const routes = [...dashboardHtml.matchAll(/<a href="#\/([a-z]+)" data-route="([a-z]+)">/g)];

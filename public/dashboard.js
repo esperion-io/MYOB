@@ -50,6 +50,26 @@ import { inventoryHashFor, overviewTileHash, overviewTileState, usedInCount, use
 import { idleState, landingRoute, navVisible, signInProblem, unauthorisedKind, viewAllowed } from "./session.js";
 import { renderUsersPage } from "./users.js";
 import { renderActivityPage } from "./activity.js";
+import { nzDateTime } from "./activity.js";
+import {
+  LOCATION_CHECKS,
+  LOCATION_CHECK_FILTERS,
+  atLocationCell,
+  lineLocationText,
+  locationBadges,
+  locationCellModel,
+  locationEntryText,
+  locationHover,
+  locationItemQty,
+  locationLabel,
+  locationMatches,
+  locationShortName,
+  locationStatusText,
+  locationsHashFor,
+  moveText,
+  previewGroups,
+  reconcileLines,
+} from "./locations.js";
 
 /*
  * Which version this tab is running, and what each version changed (1.0).
@@ -67,9 +87,30 @@ import { renderActivityPage } from "./activity.js";
  * its entry, marked `withdrawn: "<the version that withdrew it>"`, so the list
  * still explains what was live on a given day.
  */
-const UI_VERSION = "1.20.0";
+const UI_VERSION = "1.21.0";
 
 const RELEASES = [
+  {
+    version: "1.21.0",
+    // The ship date: pushed on the evening of Sun 6 Dec 2026 NZ (plan §10: R2, by Fri 18 Dec 2026).
+    date: "2026-12-06",
+    stage: "Stage 23: Inventory by location",
+    title: "Item pages and Inventory: see where the stock is, by location",
+    summary: "Each item page now opens with where the stock is: MYOB's quantity at each location, the default picking location first, and where each open order picks from. A new Locations page shows what every location holds, and prints one location or a whole aisle.",
+    numbersChanged: false,
+    changes: [
+      "Item pages open with on hand, committed (to which order, and from which location) and free stock, then Where it is: every location MYOB has the item at, with its quantity. The default (picking) location comes first and always shows, even when it is empty; the other locations follow, most stock first. Below zero shows in red; an inactive or unknown location is marked.",
+      "Committed to open orders sits beside it: each open sale order with the location it picks from. Latest movements come next, each line with its location (\"Invoice 12345 · −50 · BC2\"); a stock move between locations shows as one entry with all its lines.",
+      "If MYOB's locations don't add up to MYOB's on hand, the item page says so. If the dashboard's own on hand differs from what the locations add up to, it shows both figures and the last count, with a link to how the stock figure was reached.",
+      "Inventory: a Location column (the default location, plus how many more), a location menu, and search by a location's code or name: searching BC4 lists everything linked to BC4 with its quantity there, beside the item's total.",
+      "The few locations MYOB gives a name are shown by that name, with the code on hover: MYOB's code \"location\" is Primary Location, Q is Quarantine. Search takes either.",
+      "Inventory: three location checks, with counts: default location empty while another holds stock (bring it down), stock but no default location, and below zero at a location.",
+      "Locations (new page, for everyone with Inventory): every location in walking order with what it holds. Open one to see every item linked to it, including items whose default it is while it is empty. Print one location, or a whole aisle.",
+      "Purchasing, By item: the same three location checks are in its filter menu, and its search also finds a location's code or name.",
+    ],
+    numbers: "None. On hand, committed, free stock, cover, risk, suggestions and the exports are exactly as before. The location figures are MYOB's own, as at the last sync, and feed no other figure.",
+    check: "Inventory: search a location code such as AC3. Every item linked to it is listed, with its quantity there. Open one: the item page shows the same quantity under Where it is.",
+  },
   {
     version: "1.20.0",
     // The ship date: pushed after midnight NZ on 2-3 Dec 2026 (planned for Tue 15 Dec).
@@ -710,6 +751,8 @@ let facetCache = null;
 
 const invState = {
   q: "", filter: "all", region: "", sort: "risk", dir: "", page: 1,
+  // A location's uid (1.21): only items linked to it, with their quantity there.
+  location: "",
   // Independent facets. Kept as separate fields, never combined into one
   // compound category — Allied already do that by hand in MYOB and the whole
   // point of P4 is to stop them having to.
@@ -773,6 +816,10 @@ const INVENTORY_FILTERS = [
   ["stock_no_cost", "Stock with no cost"],
   ["no_supplier", "No supplier set"],
   ["inactive_stock", "Inactive with stock"],
+  // The location checks (1.21, plan A2.5): MYOB's location figures.
+  ["default_empty", "Default location empty, stock elsewhere"],
+  ["no_default", "Stock but no default location"],
+  ["negative_location", "Below zero at a location"],
 ];
 
 /** The two minimum stock filters (1.15): a server before 1.15 lists everything for them. */
@@ -2341,6 +2388,7 @@ function applyInventoryQuery(queryString) {
   invState.q = p.get("q") ?? "";
   invState.filter = p.get("filter") ?? "all";
   invState.region = p.get("region") ?? "";
+  invState.location = p.get("location") ?? "";
   invState.sort = p.get("sort") ?? "risk";
   invState.dir = p.get("dir") ?? "";
   invState.productType = p.get("productType") ?? "";
@@ -2428,6 +2476,8 @@ function route() {
     overview: renderOverview,
     inventory: renderInventory,
     item: () => renderItem(arg),
+    // 1.21: MYOB's locations, one location (#/locations/<uid>), or an aisle to print.
+    locations: () => renderLocations(arg ?? "", query),
     products: renderProducts,
     suppliers: renderSuppliers,
     purchasing: () => renderPurchasing(arg),
@@ -2939,14 +2989,21 @@ async function renderInventory() {
       ${presetButtonsHtml("data-preset")}
       <button class="chip-btn clear" id="inv-clear">Clear</button>
     </div>
+    <div class="presets loc-checks" id="inv-loc-checks" hidden>
+      <span class="presets-label" title="MYOB's location figures, as at the last sync">Location checks</span>
+      ${LOCATION_CHECKS.map(
+        (c) => `<button class="chip-btn" data-loc-check="${c.key}" title="${esc(c.title)}">${esc(c.label)} <span class="chip-count"></span></button>`,
+      ).join("")}
+    </div>
     <div class="toolbar">
-      <input type="search" id="inv-q" placeholder="Search number, name, supplier…" value="${esc(invState.q)}" />
+      <input type="search" id="inv-q" placeholder="Search number, name, supplier, location…" value="${esc(invState.q)}" />
       <select id="inv-filter" aria-label="Filter">
         ${INVENTORY_FILTERS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("")}
       </select>
       <select id="inv-region" aria-label="Supplier region">
         ${INVENTORY_REGIONS.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join("")}
       </select>
+      <select id="inv-location" aria-label="Location"><option value="">All locations</option></select>
       <select id="inv-type" aria-label="Product type"><option value="">All product types</option></select>
       <select id="inv-finish" aria-label="Product finish"><option value="">All finishes</option></select>
       <select id="inv-tag" aria-label="Tag"><option value="">All tags</option></select>
@@ -2980,18 +3037,19 @@ async function renderInventory() {
   filter.value = invState.filter;
   region.value = invState.region;
   loadFacetMenus();
+  loadLocationMenu();
 
   main.querySelectorAll("[data-preset]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const preset = INVENTORY_PRESETS.find((p) => p.id === btn.dataset.preset);
       if (!preset) return;
       // A preset sets only what it names; anything else returns to default.
-      Object.assign(invState, { q: "", filter: "all", region: "", sort: "risk", dir: "", page: 1 }, preset.state);
+      Object.assign(invState, { q: "", filter: "all", region: "", location: "", sort: "risk", dir: "", page: 1 }, preset.state);
       renderInventory();
     }),
   );
   document.getElementById("inv-clear").addEventListener("click", () => {
-    Object.assign(invState, { q: "", filter: "all", region: "", sort: "risk", dir: "", page: 1 });
+    Object.assign(invState, { q: "", filter: "all", region: "", location: "", sort: "risk", dir: "", page: 1 });
     renderInventory();
   });
   let debounce;
@@ -3013,11 +3071,69 @@ async function renderInventory() {
     invState.page = 1;
     loadInventoryTable();
   });
+  document.getElementById("inv-location").addEventListener("change", (e) => {
+    invState.location = e.currentTarget.value;
+    invState.page = 1;
+    loadInventoryTable();
+  });
+  // The location checks (1.21): each opens Inventory on its filter, as a quick view does.
+  main.querySelectorAll("[data-loc-check]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      // Everything else back to its default, as an Overview tile does, so the list is exactly the chip's count.
+      Object.assign(invState, overviewTileState(btn.dataset.locCheck));
+      renderInventory();
+    }),
+  );
   await loadInventoryTable();
+}
+
+/*
+ * MYOB's locations, fetched once a page (1.21): the Inventory location menu
+ * and the Locations page read the same list, in walking order. Not kept past
+ * a reload: the figures are as at the last sync.
+ */
+let locationListCache = null;
+
+async function locationList() {
+  if (!locationListCache || Date.now() - locationListCache.at > 60_000) {
+    const data = await fetchJson("/api/insights/locations");
+    locationListCache = { at: Date.now(), data };
+  }
+  return locationListCache.data;
+}
+
+/** The Inventory location menu, grouped by aisle. A server before 1.21 has no list: the menu stays hidden. */
+async function loadLocationMenu() {
+  const select = document.getElementById("inv-location");
+  if (!select) return;
+  try {
+    const data = await locationList();
+    const groups = new Map();
+    for (const loc of data.locations) {
+      if (!groups.has(loc.aisle)) groups.set(loc.aisle, []);
+      groups.get(loc.aisle).push(loc);
+    }
+    select.innerHTML = `<option value="">All locations</option>${[...groups]
+      .map(
+        ([aisle, locs]) => `<optgroup label="${esc(aisle === "Other" ? "Other locations" : `Aisle ${aisle}`)}">${locs
+          .map((l) => `<option value="${esc(l.uid)}">${esc(locationLabel(l))}${l.items ? ` (${qty(l.items)})` : ""}</option>`)
+          .join("")}</optgroup>`,
+      )
+      .join("")}`;
+    // A location in the address that the list lacks still shows as chosen.
+    if (invState.location && !data.locations.some((l) => l.uid === invState.location)) {
+      select.insertAdjacentHTML("beforeend", `<option value="${esc(invState.location)}">Unknown location</option>`);
+    }
+    select.value = invState.location;
+  } catch {
+    select.hidden = true;
+  }
 }
 
 /** Items on the current inventory page, for instant row expansion. */
 let invItems = new Map();
+/** What the page calls the location the table is filtered to (its code, or its MYOB name), as the server echoed it (1.21). */
+let invLocationName = null;
 let invTargetCover = null;
 let invLastDir = "desc";
 /** /items/:uid for Inventory's expand panel, by its dated URL (withWindow). */
@@ -3036,6 +3152,7 @@ function activeViewSummary(total, filterIgnored = false) {
   if (invState.filter && invState.filter !== "all" && filterLabel) bits.push(filterLabel.toLowerCase());
   if (invState.region)
     bits.push(invState.region === "none" ? "unlabelled region" : `from ${invState.region}`);
+  if (invState.location && invLocationName) bits.push(`at ${invLocationName}`);
   if (invState.q) bits.push(`matching “${invState.q}”`);
   const sortLabel = INVENTORY_SORTS.find(([v]) => v === invState.sort)?.[1] ?? "risk";
   // A gap sorts by the day it starts (1.11), so it reads as dates do.
@@ -3061,8 +3178,17 @@ async function loadInventoryTable() {
   if (invState.productType) params.set("productType", invState.productType);
   if (invState.productFinish) params.set("productFinish", invState.productFinish);
   if (invState.tag) params.set("tag", invState.tag);
+  if (invState.location) params.set("location", invState.location);
   const data = await fetchJson(withWindow(`/api/insights/items?${params}`));
   invItems = new Map(data.items.map((i) => [i.uid, i]));
+  // MYOB's location figures (1.21). A server before 1.21 sends none: no
+  // Location column, no checks, and a location filter it ignored is said so.
+  const hasLocations = data.locationChecks != null;
+  // A 1.21 server that could not read MYOB's location figures says so with null.
+  const locationsFailed = "locationChecks" in data && data.locationChecks == null;
+  invLocationName = data.location?.code ? locationShortName(data.location) : null;
+  const atLocation = hasLocations ? (data.location?.uid ? data.location : data.searchLocation) : null;
+  showLocationChecks(data);
   invTargetCover = data.targetCoverWeeks ?? null;
   invLastDir = data.dir ?? "desc";
   // A server that does not know the requested sort (cover_incl on 1.2) falls
@@ -3086,7 +3212,11 @@ async function loadInventoryTable() {
     // 2 weeks even unfiltered.
     (invState.filter === "cover_lt2" && data.filter !== "cover_lt2") ||
     // min_zero / min_set (1.15) on a server before 1.15, which echoes "all".
-    (MIN_ZERO_FILTERS.has(invState.filter) && data.filter !== invState.filter);
+    (MIN_ZERO_FILTERS.has(invState.filter) && data.filter !== invState.filter) ||
+    // The location checks (1.21) on a server before 1.21, which echoes "all".
+    (LOCATION_CHECK_FILTERS.has(invState.filter) && data.filter !== invState.filter);
+  // A location the server didn't apply (before 1.21) lists everything: say so.
+  const locationIgnored = Boolean(invState.location) && data.location?.uid !== invState.location;
 
   syncInventoryUrl();
   // Built once in renderInventory, so it went stale on every filter, sort or
@@ -3102,6 +3232,12 @@ async function loadInventoryTable() {
     '<th class="caret-h"></th>',
     sortTh("risk", "risk", "Risk"),
     sortTh("number", null, "Item"),
+    ...(hasLocations
+      ? ['<th title="The default (picking) location in MYOB, and how many other locations the item is linked to">Location</th>']
+      : []),
+    ...(atLocation
+      ? [`<th class="num src-myob-h" title="MYOB's quantity at ${esc(atLocation.code ? locationHover(atLocation) : "this location")}, as at the last sync: a MYOB location figure, beside the item's total under On hand">At ${esc(atLocation.code ? locationShortName(atLocation) : "location")}</th>`]
+      : []),
     sortTh("on_hand", null, "On hand", "num"),
     sortTh("committed", "committed", "Committed", "num"),
     sortTh("available", "free_stock", "Free stock", "num"),
@@ -3118,6 +3254,18 @@ async function loadInventoryTable() {
   container.innerHTML = `
     ${historicalNotice(data)}
     <p class="view-summary">${esc(activeViewSummary(data.total, filterIgnored))}</p>
+    ${
+      locationIgnored
+        ? '<div class="notice warn">This server can\'t filter by location yet, so every location is listed.</div>'
+        : ""
+    }
+    ${
+      locationsFailed
+        ? '<div class="notice warn">MYOB\'s location figures could not be read just now, so locations, the location menu and the location checks are left out. Reload to try again.</div>'
+        : ""
+    }
+    ${hasLocations ? locationsAsAtHintHtml(data, atLocation) : ""}
+    ${data.searchLocation && !invState.location ? searchLocationNoteHtml(data.searchLocation) : ""}
     <div class="table-wrap"><table>
       <thead><tr>${headers.join("")}</tr></thead>
       <tbody>
@@ -3129,6 +3277,8 @@ async function loadInventoryTable() {
                     <td class="caret">▸</td>
                     <td>${riskPill(i.risk.score)}</td>
                     <td><a href="#/item/${esc(i.uid)}"><strong>${esc(i.number ?? "—")}</strong></a><br /><span class="muted">${esc((i.name ?? "").slice(0, 60))}</span></td>
+                    ${hasLocations ? `<td>${locationCellHtml(i.locationSummary)}</td>` : ""}
+                    ${atLocation ? atLocationTdHtml(i.locationSummary?.at) : ""}
                     <td class="num">${qty(i.qtyOnHand)}</td>
                     <td class="num">${qty(i.qtyCommitted)}</td>
                     <td class="num"><strong>${qty(i.qtyFreeStock)}</strong></td>
@@ -3159,7 +3309,7 @@ async function loadInventoryTable() {
     </div>`;
 
   container.querySelector("#inv-empty-clear")?.addEventListener("click", () => {
-    Object.assign(invState, { q: "", filter: "all", region: "", sort: "risk", dir: "", page: 1 });
+    Object.assign(invState, { q: "", filter: "all", region: "", location: "", sort: "risk", dir: "", page: 1 });
     renderInventory();
   });
 
@@ -3192,6 +3342,68 @@ async function loadInventoryTable() {
     invState.page += 1;
     loadInventoryTable();
   });
+  container.querySelector("[data-only-location]")?.addEventListener("click", (e) => {
+    Object.assign(invState, { q: "", location: e.currentTarget.dataset.onlyLocation, page: 1 });
+    renderInventory();
+  });
+}
+
+/* ---------- 1.21: locations in the Inventory table ---------- */
+
+/** The Location cell: the default location, plus "+N more", every location on hover. */
+function locationCellHtml(summary) {
+  const cell = locationCellModel(summary, qty);
+  if (!cell) return '<span class="muted">—</span>';
+  if (!cell.main) return `<span class="muted" title="${esc(cell.title)}">none</span>`;
+  return `<span class="loc-code${cell.noDefault ? " no-default" : ""}" title="${esc(cell.title)}">${esc(cell.main)}</span>${
+    cell.more > 0 ? ` <span class="muted">+${cell.more} more</span>` : ""
+  }${cell.noDefault ? '<br /><span class="badge warn" title="MYOB holds this item at a location but no default location is set">no default</span>' : ""}`;
+}
+
+/** The "At BC4" cell: MYOB's quantity at the location filtered to, or searched by. */
+function atLocationTdHtml(at) {
+  const cell = atLocationCell(at, qty);
+  return `<td class="num ${cell.tone}" title="${esc(cell.title)}">${esc(cell.text)}${
+    cell.note ? `<br /><span class="muted">${esc(cell.note)}</span>` : ""
+  }</td>`;
+}
+
+/** A search that is a location's code (or its MYOB name) also lists what is linked to it: say so, with the way to that list alone. */
+function searchLocationNoteHtml(loc) {
+  const name = locationShortName(loc);
+  const what = name !== loc.code
+    ? `${esc(name)} (MYOB code “${esc(loc.code)}”) is a location`
+    : `${esc(loc.code)} is a location`;
+  return `<p class="hint">${what}: the items linked to it are listed with their quantity there, beside anything else that matches.
+    <button type="button" class="linkish" data-only-location="${esc(loc.uid)}">Show only ${esc(name)}</button></p>`;
+}
+
+/**
+ * When MYOB's location figures were read, said on screen (plan A2.7), and that
+ * they are today's at a past date: MYOB keeps no location history.
+ */
+function locationsAsAtHintHtml(data, atLocation) {
+  const when = data.locationsAsOf;
+  const what = atLocation ? `Location and At ${esc(atLocation.code ? locationShortName(atLocation) : "location")}` : "Location";
+  return `<p class="hint loc-asat">${what}: MYOB location figures, ${esc(asAtWords(when))}${
+    isHistorical() ? `, today's: MYOB keeps no location history, so they are not ${esc(dateFmt(windowState.asAt))}'s, and nor are the location checks` : ""
+  }.</p>`;
+}
+
+/** The location check chips (1.21): counts over every item, from the server. Hidden before 1.21. */
+function showLocationChecks(data) {
+  const bar = document.getElementById("inv-loc-checks");
+  if (!bar) return;
+  const counts = data.locationChecks;
+  bar.hidden = !counts;
+  if (!counts) return;
+  for (const btn of bar.querySelectorAll("[data-loc-check]")) {
+    const key = btn.dataset.locCheck;
+    btn.querySelector(".chip-count").textContent = qty(counts[key] ?? 0);
+    btn.classList.toggle("on", invState.filter === key);
+  }
+  const label = bar.querySelector(".presets-label");
+  if (label && data.locationsAsOf) label.title = `MYOB's location figures, as at ${nzDateTime(data.locationsAsOf)}`;
 }
 
 /*
@@ -3551,6 +3763,8 @@ async function loadExpandExtras(uid, el, known = null) {
       itemDetailCache.set(url, detail);
     }
     const moves = (detail.movements || []).slice(0, 5);
+    // 1.21: whole documents, each line with its location, never half a move.
+    const groups = Array.isArray(detail.movementGroups) ? previewGroups(detail.movementGroups, 5) : null;
     // 1.9: the next delivery beside On order, and the incoming list below.
     const next = el.closest(".expand-panel")?.querySelector(".expand-next");
     if (next && !next.innerHTML.trim()) next.innerHTML = nextDeliveryHtml(detail, "next-note");
@@ -3563,7 +3777,11 @@ async function loadExpandExtras(uid, el, known = null) {
         <div>
           <h3>Latest movements (MYOB evidence)</h3>
           ${
-            moves.length
+            groups
+              ? groups.length
+                ? `<div class="table-wrap"><table>${groups.map((g) => movementGroupRowsHtml(g, { compact: true })).join("")}</table></div>`
+                : '<p class="muted">No movements in the synced window.</p>'
+              : moves.length
               ? `<div class="table-wrap"><table>
                   <tbody>${moves
                     .map((m) => {
@@ -3815,7 +4033,9 @@ function incomingScheduleHtml(d) {
       <section class="panel" id="item-incoming">
         <h2>Open purchase orders today</h2>
         <p class="hint">MYOB keeps no PO history; expected dates exist only for today. These are the
-        purchase orders open now, whatever date is chosen at the top of the page.</p>
+        purchase orders open now, whatever date is chosen at the top of the page.${
+          d.sourcesAsAt ? ` MYOB purchase orders, ${esc(asAtWords(d.sourcesAsAt.onOrder))}.` : ""
+        }</p>
         ${
           rows.length
             ? `<div class="table-wrap"><table>
@@ -3839,6 +4059,7 @@ function incomingScheduleHtml(d) {
   return `
     <section class="panel" id="item-incoming">
       <h2>Incoming purchase orders</h2>
+      ${d.sourcesAsAt ? `<p class="hint">MYOB purchase orders, ${esc(asAtWords(d.sourcesAsAt.onOrder))}.</p>` : ""}
       ${
         rows.length
           ? `<div class="table-wrap"><table class="incoming-table">
@@ -4099,6 +4320,400 @@ function outlookStripHtml(m) {
     </div>`;
 }
 
+/* ---------- 1.21: the Locations page (plan A2.4) ----------
+ *
+ * Every active MYOB location in walking order (aisle, then a natural sort of
+ * the code, until Allied confirm theirs), with what each holds; open one to
+ * see every item linked to it, and print one location or one aisle. MYOB
+ * location figures, as at the last sync: no date or window applies, so the
+ * control bar is hidden here. Names and notes are MYOB's; Allied edit them in
+ * MYOB.
+ */
+
+const locState = { q: "", stockedOnly: false };
+
+async function renderLocations(arg, query) {
+  const params = new URLSearchParams(query ?? "");
+  // Decoded here, not in route(), so a mangled address is a notice, not an uncaught error.
+  if (arg) return renderLocationItems({ location: decodeURIComponent(arg) });
+  if (params.get("aisle")) return renderLocationItems({ aisle: params.get("aisle") });
+  locState.q = params.get("q") ?? locState.q;
+  main.innerHTML = `
+    <div class="page-head">
+      <div>
+        <h1>Locations</h1>
+        <p class="page-sub">MYOB's locations in walking order, with what each one holds. Open a location to see
+        every item linked to it, or print a location or an aisle. Names and notes come from MYOB: edit them there.</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input type="search" id="loc-q" placeholder="Search code, name, notes…" value="${esc(locState.q)}" />
+      <label class="check-inline"><input type="checkbox" id="loc-stocked" ${locState.stockedOnly ? "checked" : ""} /> Only locations with items</label>
+    </div>
+    <div id="loc-table"><p class="loading">Loading locations…</p></div>`;
+  const q = document.getElementById("loc-q");
+  let debounce;
+  q.addEventListener("input", () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      locState.q = q.value;
+      drawLocationsTable();
+    }, 200);
+  });
+  document.getElementById("loc-stocked").addEventListener("change", (e) => {
+    locState.stockedOnly = e.currentTarget.checked;
+    drawLocationsTable();
+  });
+  await drawLocationsTable();
+}
+
+async function drawLocationsTable() {
+  const container = document.getElementById("loc-table");
+  if (!container) return;
+  const data = await locationList();
+  const shown = data.locations.filter((l) => locationMatches(l, locState.q) && (!locState.stockedOnly || l.items > 0));
+  const byAisle = new Map();
+  for (const l of shown) {
+    if (!byAisle.has(l.aisle)) byAisle.set(l.aisle, []);
+    byAisle.get(l.aisle).push(l);
+  }
+  const flags = (l) =>
+    [
+      l.known === false ? '<span class="badge warn" title="An item names this location, but MYOB\'s location list doesn\'t hold it">Unknown location</span>' : "",
+      l.active === false ? '<span class="badge warn">Inactive</span>' : "",
+      l.emptyDefaults ? `<span class="badge idle" title="Items whose default (picking) location this is, with nothing here">${qty(l.emptyDefaults)} default${l.emptyDefaults === 1 ? "" : "s"} empty</span>` : "",
+      l.negative ? `<span class="badge fail">${qty(l.negative)} below zero</span>` : "",
+    ].join(" ");
+  container.innerHTML = `
+    <p class="view-summary">${qty(shown.length)} of ${qty(data.total)} locations · MYOB location figures, ${esc(asAtWords(data.asOf))}</p>
+    ${
+      shown.length
+        ? `<div class="table-wrap"><table class="loc-list">
+            <thead><tr><th>Location</th><th>Name</th><th>Notes</th><th class="num">Items</th><th class="num">Holding stock</th><th class="num">Units</th><th class="num" title="Items whose default (picking) location this is">Default for</th><th></th></tr></thead>
+            ${[...byAisle]
+              .map(
+                ([aisle, locs]) => `<tbody>
+                  <tr class="aisle-head"><th colspan="7">${esc(aisle === "Other" ? "Other locations" : `Aisle ${aisle}`)} <span class="muted">· ${qty(locs.length)} location${locs.length === 1 ? "" : "s"}</span></th>
+                    <th class="num"><a class="btn small" href="${locationsHashFor({ aisle })}">${aisle === "Other" ? "List" : `List aisle ${esc(aisle)}`}</a></th></tr>
+                  ${locs
+                    .map(
+                      (l) => `<tr class="rowlink" data-loc="${esc(l.uid)}">
+                        <td><a href="${locationsHashFor({ location: l.uid })}"><strong>${esc(l.code)}</strong></a></td>
+                        <td>${esc(l.name ?? "")}</td>
+                        <td class="muted">${esc(l.notes ?? "")}</td>
+                        <td class="num">${l.items ? qty(l.items) : '<span class="muted">0</span>'}</td>
+                        <td class="num">${qty(l.stocked)}</td>
+                        <td class="num${l.units < 0 ? " neg" : ""}">${qty(l.units)}</td>
+                        <td class="num">${qty(l.defaults)}</td>
+                        <td>${flags(l)}</td>
+                      </tr>`,
+                    )
+                    .join("")}
+                </tbody>`,
+              )
+              .join("")}
+          </table></div>`
+        : '<p class="muted">No location matches.</p>'
+    }`;
+  container.querySelectorAll("tr[data-loc]").forEach((tr) =>
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest("a")) return;
+      location.hash = locationsHashFor({ location: tr.dataset.loc });
+    }),
+  );
+}
+
+/** One location's items, or every location in an aisle: the screen and its printout. */
+async function renderLocationItems(which) {
+  main.innerHTML = '<p class="loading">Loading…</p>';
+  const params = new URLSearchParams(which.location ? { location: which.location } : { aisle: which.aisle });
+  let data;
+  try {
+    data = await fetchJson(`/api/insights/locations/items?${params}`);
+  } catch (err) {
+    main.innerHTML = `<p class="crumbs"><a href="#/locations">&larr; Locations</a></p><div class="notice warn">${esc(err.message)}</div>`;
+    return;
+  }
+  const single = Boolean(which.location);
+  const first = data.groups[0]?.location;
+  // A location MYOB names is headed by its name, with its code beside it ("Primary Location", MYOB code
+  // "location"); a shelf by its code. The printout says "Location AC3", or the name and code.
+  const named = single && first && locationHover(first) !== locationShortName(first);
+  const title = single ? locationShortName(first) : which.aisle === "Other" ? "Other locations" : `Aisle ${which.aisle}`;
+  const printTitle = single ? (named ? locationHover(first) : `Location ${title}`) : title;
+  const printedAt = nzDateTime(new Date().toISOString());
+  main.innerHTML = `
+    <div class="print-only print-head">
+      <strong>Allied Fastenings · ${esc(printTitle)}</strong>
+      <span>Printed <span data-printed-at>${esc(printedAt)}</span> · MYOB location figures ${esc(asAtWords(data.asOf))}</span>
+    </div>
+    <div class="page-head">
+      <div>
+        <p class="crumbs"><a href="#/locations">&larr; Locations</a></p>
+        <h1>${esc(single ? title : `${title}: every location`)}</h1>
+        <p class="page-sub">${
+          single
+            ? `${named ? `MYOB code: ${esc(first.code)} · ` : ""}${esc(first.notes ?? "")}${first.notes ? " · " : ""}${qty(first.items)} item${first.items === 1 ? "" : "s"} linked, ${qty(first.stocked)} holding stock, ${qty(first.units)} units`
+            : `${qty(data.groups.length)} locations, in walking order`
+        } · MYOB location figures, ${esc(asAtWords(data.asOf))}</p>
+      </div>
+      <div class="head-actions">
+        <button class="btn" id="loc-print" type="button">Print this list</button>
+        ${single && first.aisle !== "Other" ? `<a class="btn" href="${locationsHashFor({ aisle: first.aisle })}">Aisle ${esc(first.aisle)}</a>` : ""}
+      </div>
+    </div>
+    ${data.groups.map((g) => locationGroupHtml(g, single)).join("")}`;
+  document.getElementById("loc-print").addEventListener("click", () => window.print());
+}
+
+// A printout says when it was printed, however it was printed (the button or the browser's own Print).
+window.addEventListener("beforeprint", () => {
+  const at = document.querySelector("[data-printed-at]");
+  if (at) at.textContent = nzDateTime(new Date().toISOString());
+});
+
+/** One location's linked items: what is here, what should be (its default), and where else each item is. */
+function locationGroupHtml(g, single) {
+  const loc = g.location;
+  const head = single
+    ? ""
+    : `<h2 class="loc-group-head"><a href="${locationsHashFor({ location: loc.uid })}">${esc(locationShortName(loc))}</a>
+        <span class="muted">${locationHover(loc) !== locationShortName(loc) ? `· MYOB code: ${esc(loc.code)} ` : ""}· ${qty(loc.items)} item${loc.items === 1 ? "" : "s"}${loc.notes ? ` · ${esc(loc.notes)}` : ""}</span></h2>`;
+  const badges = (it) =>
+    [
+      it.isDefault ? '<span class="badge brand" title="This is the item\'s default (picking) location">Default here</span>' : "",
+      it.isReceiveDefault ? '<span class="badge idle">Receive default</span>' : "",
+      it.isActive === false ? '<span class="badge warn">Inactive item</span>' : "",
+    ].join(" ");
+  return `<section class="panel loc-group">
+    ${head}
+    ${
+      g.items.length
+        ? `<div class="table-wrap"><table>
+            <thead><tr><th>Item</th><th class="num">Qty here</th><th></th><th>Also at</th></tr></thead>
+            <tbody>${g.items
+              .map((it) => {
+                const q = locationItemQty(it, qty);
+                return `<tr>
+                  <td><a href="#/item/${esc(it.uid)}"><strong>${esc(it.number ?? "—")}</strong></a><br /><span class="muted">${esc((it.name ?? "").slice(0, 70))}</span></td>
+                  <td class="num ${q.tone}">${esc(q.text)}${q.note ? `<br /><span class="muted">${esc(q.note)}</span>` : ""}</td>
+                  <td>${badges(it)}</td>
+                  <td class="loc-elsewhere">${
+                    it.elsewhere.length
+                      ? it.elsewhere
+                          .map((e) => `<span${e.qty != null && e.qty < 0 ? ' class="neg"' : ""} title="${esc(locationEntryText(e, qty, { hover: true }))}">${esc(locationEntryText(e, qty))}</span>`)
+                          .join("<br />")
+                      : '<span class="muted">nowhere else</span>'
+                  }</td>
+                </tr>`;
+              })
+              .join("")}</tbody>
+          </table></div>`
+        : '<p class="muted">No items are linked to this location.</p>'
+    }
+  </section>`;
+}
+
+/* ---------- 1.21: where the stock is, on the item page (plan A2.1, A2.2, A2.6, A2.7) ---------- */
+
+/** "as at 5 Dec 2026, 5:45 pm" in NZ time, for a source's last read from MYOB. */
+function asAtWords(iso) {
+  return iso ? `as at ${nzDateTime(iso)}` : "as at the last sync";
+}
+
+/**
+ * The top of the item page, before anything else: on hand, committed (to which
+ * orders, and the location each picks from) and free, then where the stock is
+ * and the open orders holding it. Drawn only by a server that sends locations.
+ */
+function stockAndLocationsHtml(d) {
+  if (d.locations === undefined || !d.openOrders) return "";
+  return `
+    ${stockSentenceHtml(d)}
+    <div class="two-col stock-locations">
+      <div>${itemLocationsPanelHtml(d)}</div>
+      <div>${openOrdersPanelHtml(d)}</div>
+    </div>`;
+}
+
+/** "1,000 on hand · 500 committed to order 12345 (from BC2) · free 500". */
+function stockSentenceHtml(d) {
+  const i = d.item;
+  const o = d.openOrders;
+  let committed = `<strong>${qty(i.qtyCommitted)}</strong> committed`;
+  if (!isHistorical() && o.orders === 1 && o.rows.length) {
+    // Each location once, as the page calls it, with its MYOB code on hover when that is a name.
+    const froms = new Map(o.rows.map((r) => [lineLocationText(r.location), r.location]));
+    const fromHtml = [...froms]
+      .map(([text, loc]) => {
+        const hover = loc?.code ? locationHover(loc) : text;
+        return hover !== text ? `<span title="${esc(hover)}">${esc(text)}</span>` : esc(text);
+      })
+      .join(", ");
+    const only = [...froms.keys()];
+    committed += ` to order ${esc(o.rows[0].number ?? "—")} (${only.length === 1 && only[0] === "location not recorded" ? "location not recorded" : `from ${fromHtml}`})`;
+  } else if (!isHistorical() && o.orders > 1) {
+    committed += ` to ${qty(o.orders)} open orders`;
+  }
+  return `<p class="stock-sentence"><strong>${qty(i.qtyOnHand)}</strong> on hand · ${committed} · free <strong>${qty(i.qtyFreeStock)}</strong></p>`;
+}
+
+function itemLocationsPanelHtml(d) {
+  const L = d.locations;
+  if (L === null) {
+    return `<section class="panel" id="item-locations"><h2>Where it is</h2>
+      <p class="muted">MYOB's location figures could not be read just now. Reload to try again.</p></section>`;
+  }
+  const status = locationStatusText(L.status, Boolean(L.defaultUid));
+  const listed = L.rows.filter((r) => r.listed).length;
+  const rows = L.rows
+    .map(
+      (r) => `<tr>
+        <td><a href="${locationsHashFor({ location: r.uid })}"><strong>${esc(locationShortName(r))}</strong></a>${
+          locationHover(r) !== locationShortName(r) ? `<br /><span class="muted">MYOB code: ${esc(r.code)}</span>` : ""
+        }</td>
+        <td class="num${r.qty != null && r.qty < 0 ? " neg" : ""}">${
+          r.qty == null ? '<span class="muted" title="MYOB lists no locations for this item">not known</span>' : qty(r.qty)
+        }</td>
+        <td>${locationBadges(r)
+          .map(([label, tone, title]) => `<span class="badge ${tone}" title="${esc(title)}">${esc(label)}</span>`)
+          .join(" ")}</td>
+      </tr>`,
+    )
+    .join("");
+  const recon = reconcileLines(L.reconcile, qty, dateFmt)
+    .map(
+      (line) => `<div class="notice ${line.tone} loc-recon">${esc(line.text)}${
+        line.linkToLedger
+          ? ` <button type="button" class="linkish" data-scroll-to="item-ledger">How the stock figure was reached &darr;</button>`
+          : ""
+      }</div>`,
+    )
+    .join("");
+  return `<section class="panel" id="item-locations">
+    <h2>Where it is</h2>
+    <p class="hint">MYOB location figures, ${esc(asAtWords(L.asOf))}.${
+      isHistorical() ? ` Today's: MYOB keeps no location history, so these are not ${esc(dateFmt(windowState.asAt))}'s.` : ""
+    } Default first, then the most stock.</p>
+    ${status ? `<p class="${L.status === "missing" ? "notice warn" : "muted"}">${esc(status)}</p>` : ""}
+    ${
+      L.status === "rows" && !L.defaultUid
+        ? '<p class="notice warn">No default set: MYOB has stock of this item but no default (picking) location. Set one on the item in MYOB.</p>'
+        : ""
+    }
+    ${
+      L.rows.length
+        ? `<div class="table-wrap"><table class="loc-table">
+            <thead><tr><th>Location</th><th class="num">Qty</th><th></th></tr></thead>
+            <tbody>${rows}</tbody>
+            ${listed > 1 && L.total != null ? `<tfoot><tr><td>Locations add up to</td><td class="num"><strong>${qty(L.total)}</strong></td><td></td></tr></tfoot>` : ""}
+          </table></div>`
+        : ""
+    }
+    ${recon}
+  </section>`;
+}
+
+/** The open sale orders holding the committed stock, each with the location it picks from. */
+function openOrdersPanelHtml(d) {
+  const o = d.openOrders;
+  const today = isHistorical() ? "Open sale orders today" : "Committed to open orders";
+  const more = o.lines > o.rows.length
+    ? `<p class="hint">The newest ${qty(o.rows.length)} of ${qty(o.lines)} open lines; all ${qty(o.orders)} orders together hold ${qty(o.qty)}.</p>`
+    : "";
+  return `<section class="panel" id="item-orders">
+    <h2>${today}</h2>
+    <p class="hint">MYOB sale orders, ${esc(asAtWords(d.sourcesAsAt?.openOrders))}.${
+      isHistorical() ? " MYOB keeps no order history: these are the orders open now, whatever date is chosen." : ""
+    } From = the location the order line picks from.
+      <button type="button" class="linkish" data-scroll-to="item-incoming">On order &darr;</button></p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Order</th><th>Ordered</th><th>Promised</th><th>Customer</th><th class="num">Qty</th><th>From</th></tr></thead>
+      <tbody>${
+        o.rows.length
+          ? o.rows
+              .map(
+                (r) => `<tr><td><strong>${esc(r.number ?? "—")}</strong></td><td>${dateFmt(r.date)}</td>
+                  <td>${r.promisedDate ? dateFmt(r.promisedDate) : '<span class="muted">—</span>'}</td>
+                  <td class="muted">${esc(r.customer ?? "")}</td><td class="num">${qty(r.qty)}</td>
+                  <td>${locationLinkHtml(r.location)}</td></tr>`,
+              )
+              .join("")
+          : '<tr><td colspan="6" class="muted">No open sale orders.</td></tr>'
+      }</tbody>
+    </table></div>
+    ${more}
+  </section>`;
+}
+
+/** A line's location, linked to its Locations page: its code, or its MYOB name with the code on hover; or why there is none. */
+function locationLinkHtml(loc) {
+  return loc?.code
+    ? `<a href="${locationsHashFor({ location: loc.uid })}" title="${esc(locationHover(loc))}">${esc(lineLocationText(loc))}</a>`
+    : `<span class="muted">${esc(lineLocationText(loc))}</span>`;
+}
+
+/** One document's movements: one row, or a group with a row per line (a split move shows whole). */
+function movementGroupRowsHtml(g, { compact = false } = {}) {
+  const [label, tone] = MOVEMENT_KIND[g.kind] ?? [g.kind, "idle"];
+  const sign = (n) => `${n > 0 ? "+" : ""}${qty(n)}`;
+  const locCell = locationLinkHtml;
+  const memo = (text) => esc(compact ? String(text ?? "").slice(0, 40) : (text ?? ""));
+  if (g.lines.length === 1) {
+    const l = g.lines[0];
+    return `<tbody class="move-group"><tr>
+      <td><span class="badge ${tone}">${esc(label)}</span></td>
+      <td>${esc(g.doc ?? "—")}</td>
+      <td>${dateFmt(g.date)}</td>
+      <td class="num">${sign(l.delta)}</td>
+      <td>${locCell(l.location)}</td>
+      <td class="muted">${memo(g.counterparty ?? l.description)}</td>
+    </tr></tbody>`;
+  }
+  // The server's move names codes; say them as the lines do (Primary Location for "location").
+  const names = new Map(g.lines.filter((l) => l.location?.code).map((l) => [l.location.code, lineLocationText(l.location)]));
+  const move = moveText(g.move, (code) => names.get(code) ?? code);
+  return `<tbody class="move-group multi">
+    <tr class="move-head">
+      <td><span class="badge ${tone}">${esc(label)}</span></td>
+      <td>${esc(g.doc ?? "—")}</td>
+      <td>${dateFmt(g.date)}</td>
+      <td class="num"><strong>${sign(g.net)}</strong></td>
+      <td${move && moveText(g.move) !== move ? ` title="${esc(`MYOB codes: ${moveText(g.move).replace(/^Moved /, "")}`)}"` : ""}>${
+        move ? `<strong>${esc(move)}</strong>` : `<span class="muted">${g.lines.length} lines</span>`
+      }</td>
+      <td class="muted">${memo(g.counterparty)}</td>
+    </tr>
+    ${g.lines
+      .map(
+        (l) => `<tr class="move-line"><td></td><td></td><td></td>
+          <td class="num${l.delta < 0 ? " neg" : ""}">${sign(l.delta)}</td>
+          <td>${locCell(l.location)}</td>
+          <td class="muted">${memo(l.description)}</td></tr>`,
+      )
+      .join("")}
+  </tbody>`;
+}
+
+function movementGroupsPanelHtml(d) {
+  const groups = d.movementGroups;
+  const lines = groups.reduce((n, g) => n + g.lines.length, 0);
+  return `<section class="panel" id="item-movements">
+    <h2>Latest movements (MYOB evidence)</h2>
+    <p class="hint">MYOB documents, ${esc(asAtWords(d.sourcesAsAt?.movements))}, each line with the location MYOB recorded on it.
+      A document with several lines (a stock move) shows all of them.</p>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Type</th><th>Doc</th><th>Date</th><th class="num">Qty ±</th><th>Location</th><th>With / memo</th></tr></thead>
+      ${groups.length ? groups.map((g) => movementGroupRowsHtml(g)).join("") : '<tbody><tr><td colspan="6" class="muted">No movements in the synced window.</td></tr></tbody>'}
+    </table></div>
+    ${
+      d.movementDocuments > groups.length
+        ? `<p class="hint">The newest ${qty(groups.length)} of ${qty(d.movementDocuments)} documents (${qty(lines)} lines), whole documents only.</p>`
+        : ""
+    }
+  </section>`;
+}
+
 async function renderItem(uid) {
   main.innerHTML = '<p class="loading">Loading item…</p>';
   const d = await fetchJson(withWindow(`/api/insights/items/${encodeURIComponent(uid)}`));
@@ -4168,10 +4783,14 @@ async function renderItem(uid) {
       ${i.potential.qtyWindow > 0 ? '&nbsp; <span class="sw inferred"></span>Inferred (not a MYOB movement)' : ""}
       (synced ${ago(i.syncedAt)}) · MYOB "Available" includes stock on order; free stock = on hand − committed</p>
 
+    ${stockAndLocationsHtml(d)}
+
     ${Array.isArray(d.incomingSchedule) ? incomingScheduleHtml(d) : ""}
 
     <div class="two-col" style="margin-top:1.1rem">
       <div>
+        ${Array.isArray(d.movementGroups) ? movementGroupsPanelHtml(d) : ""}
+
         <section class="panel">
           <h2>Demand — ${d.chartMonths ?? 12} months to ${dateFmt(windowState.asAt)}</h2>
           <p class="hint">Dark = direct sales (invoice lines). Orange = consumed by builds of finished products. These are separate MYOB movements — never double counted.</p>
@@ -4189,7 +4808,7 @@ async function renderItem(uid) {
             : ""
         }
 
-        <section class="panel">
+        ${Array.isArray(d.movementGroups) ? "" : `<section class="panel">
           <h2>Recent movements (MYOB evidence)</h2>
           <div class="table-wrap"><table>
             <thead><tr><th>Type</th><th>Doc</th><th>Date</th><th class="num">Qty ±</th><th>With / memo</th></tr></thead>
@@ -4212,10 +4831,11 @@ async function renderItem(uid) {
               }
             </tbody>
           </table></div>
-        </section>
+        </section>`}
 
         <section class="panel">
           <h2>Purchase history</h2>
+          ${d.sourcesAsAt ? `<p class="hint">MYOB bills, ${esc(asAtWords(d.sourcesAsAt.purchases))}.</p>` : ""}
           <div class="table-wrap"><table>
             <thead><tr><th>Date</th><th>Supplier</th><th class="num">Qty</th><th class="num">Unit cost</th></tr></thead>
             <tbody>
@@ -4383,7 +5003,7 @@ async function renderItem(uid) {
           <div id="item-kit-body"></div>
         </section>
 
-        ${commitmentsHtml(d)}
+        ${d.openOrders ? "" : commitmentsHtml(d)}
       </div>
     </div>`;
 
@@ -8569,6 +9189,7 @@ function inventoryCsvUrl() {
   if (invState.productType) p.set("productType", invState.productType);
   if (invState.productFinish) p.set("productFinish", invState.productFinish);
   if (invState.tag) p.set("tag", invState.tag);
+  if (invState.location) p.set("location", invState.location);
   return `/api/insights/items.csv?${p}`;
 }
 

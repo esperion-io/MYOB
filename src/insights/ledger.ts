@@ -1582,3 +1582,235 @@ export async function positionExport(asAt?: string): Promise<{
     rows: result.rows.length,
   };
 }
+
+/* ================= Inventory by location (1.21, plan A2.6) =================
+ *
+ * MYOB keeps a quantity per location for each item (its location rows). Those
+ * are MYOB's figures, read by one module (locations.ts) and never fed into on
+ * hand, cover or demand. This is where they are compared with on hand, because
+ * this module owns every comparison with MYOB's item quantities:
+ *
+ *   - MYOB's location rows should add up to MYOB's own on hand for the item.
+ *     When they don't, that is a data error in MYOB, flagged as one.
+ *   - The dashboard's on hand (last count plus movements) can legitimately
+ *     differ from what the locations add up to. When it does, the item page
+ *     says so in one line with both figures, never picking one silently.
+ *
+ * locations.ts hands over a total, never the rows: LocationTotal.
+ */
+
+/** One item's MYOB location rows, summed by the location module. */
+export interface LocationTotal {
+  /** MYOB sent a location list for the item (an array, possibly empty). */
+  hasData: boolean;
+  /** Rows in that list. */
+  rows: number;
+  /** Every row's quantity added up: negative, inactive and unknown locations included. Null without a list. */
+  total: number | null;
+  /** Every row carried a quantity. A row without one makes the total not comparable. */
+  complete: boolean;
+  /** When MYOB's item record (on hand and locations alike) was read: myob_items.quantities_as_of. */
+  asOf: string | null;
+}
+
+/**
+ * Where an item's location list stands:
+ *   rows          MYOB lists it at one or more locations;
+ *   held_nowhere  no list, and MYOB holds none of it anywhere (on hand 0):
+ *                 MYOB sends no location list for an item it holds none of
+ *                 (A2.0 on 5 Dec 2026: all 2,166 items without one had MYOB
+ *                 on hand 0), so every location it is linked to is empty;
+ *   missing       no list, while MYOB's on hand is not 0 (or unknown): the
+ *                 locations are not known, and are never shown as 0.
+ */
+export type LocationDataStatus = "rows" | "held_nowhere" | "missing";
+
+/** The A2.0 profile's tolerance (query 4), so a count here matches it. */
+const LOCATION_TOLERANCE = 0.0005;
+
+const nearlyZero = (n: number): boolean => Math.abs(n) <= LOCATION_TOLERANCE;
+
+/**
+ * An item's location standing, from its location total and MYOB's on hand
+ * (ItemComputed.myobOnHand: today's, whatever the date). `holdsStock` is
+ * MYOB's on hand not 0, the rule the A2.0 profile counts stocked items by.
+ */
+export function locationStanding(
+  loc: Pick<LocationTotal, "hasData" | "rows">,
+  myobOnHand: number | null,
+): { status: LocationDataStatus; holdsStock: boolean } {
+  const holdsStock = myobOnHand != null && !nearlyZero(myobOnHand);
+  if (loc.hasData && loc.rows > 0) return { status: "rows", holdsStock };
+  if (myobOnHand != null && !holdsStock) return { status: "held_nowhere", holdsStock };
+  return { status: "missing", holdsStock };
+}
+
+export interface LocationReconciliation {
+  status: LocationDataStatus;
+  /** What MYOB's locations add up to: the rows' total, 0 when held nowhere, null when missing or not comparable. */
+  locationTotal: number | null;
+  /** MYOB's on hand for the item, read with the same item record. */
+  myobOnHand: number | null;
+  /** When both were read (quantities_as_of), as an ISO instant. */
+  asOf: string | null;
+  /** MYOB's location rows don't add up to MYOB's own on hand: a data error in MYOB. */
+  dataError: { locationTotal: number; myobOnHand: number; difference: number } | null;
+  /**
+   * The dashboard's on hand differs from what MYOB's locations add up to.
+   * Today only: the location figures are today's, so at a past date nothing
+   * is compared (`today` false).
+   */
+  dashboardDiffers: {
+    dashboard: number;
+    locations: number;
+    /** dashboard − locations. */
+    difference: number;
+    /** The reference point the dashboard figure counts from (the last count or the opening balance). */
+    anchorDate: string | null;
+    anchorSource: string | null;
+    /** The last physical count on or before the date (a confirmed MYOB stocktake, a typed or pasted count). */
+    lastCount: { date: string; source: string } | null;
+  } | null;
+  today: boolean;
+}
+
+/**
+ * The A2.6 comparison. Pure. Both flags can be set at once; neither figure is
+ * ever chosen over the other.
+ */
+export function reconcileLocationTotal(input: {
+  loc: LocationTotal;
+  myobOnHand: number | null;
+  /** When myobOnHand was read (quantities_as_of). A different instant from loc.asOf means a sync came between the two reads. */
+  myobAsOf?: string | null;
+  dashboardOnHand: number | null;
+  /**
+   * When the dashboard's figure was worked out. Worked out before MYOB's item
+   * record was read (a sync came in between, within the item set's 30 s), the
+   * two are not of one moment, and no difference is claimed.
+   */
+  dashboardAsOf?: string | null;
+  asAt: string;
+  today: string;
+  anchorDate: string | null;
+  anchorSource: string | null;
+  lastCount: { date: string; source: string } | null;
+}): LocationReconciliation {
+  const { loc, myobOnHand } = input;
+  const { status } = locationStanding(loc, myobOnHand);
+  const isToday = input.asAt === input.today;
+  // Read either side of a sync: the two figures are not of one moment.
+  const sameRead = input.myobAsOf === undefined || input.myobAsOf === loc.asOf;
+
+  let locationTotal: number | null = null;
+  if (status === "rows" && loc.complete && loc.total != null) locationTotal = loc.total;
+  else if (status === "held_nowhere") locationTotal = 0;
+
+  const dataError =
+    sameRead && status === "rows" && locationTotal != null && myobOnHand != null &&
+    !nearlyZero(locationTotal - myobOnHand)
+      ? { locationTotal, myobOnHand, difference: locationTotal - myobOnHand }
+      : null;
+
+  const dashboard = input.dashboardOnHand;
+  const dashboardCurrent = !input.dashboardAsOf || !loc.asOf || input.dashboardAsOf >= loc.asOf;
+  const dashboardDiffers =
+    isToday && sameRead && dashboardCurrent && locationTotal != null && dashboard != null &&
+    !nearlyZero(dashboard - locationTotal)
+      ? {
+          dashboard,
+          locations: locationTotal,
+          difference: dashboard - locationTotal,
+          anchorDate: input.anchorDate,
+          anchorSource: input.anchorSource,
+          lastCount: input.lastCount,
+        }
+      : null;
+
+  return {
+    status,
+    locationTotal: sameRead ? locationTotal : null,
+    myobOnHand,
+    asOf: loc.asOf,
+    dataError,
+    dashboardDiffers,
+    today: isToday,
+  };
+}
+
+/**
+ * The last physical count of an item on or before a date: a confirmed MYOB
+ * stocktake, or a count typed or pasted here. Not the opening balance, which
+ * is a bookkeeping conversion: an anchor is not always a count.
+ */
+export async function lastPhysicalCount(
+  itemUid: string,
+  asAt: string,
+): Promise<{ date: string; source: CountSource } | null> {
+  const r = await getPool().query(
+    `SELECT count_date::text AS count_date, source
+     FROM platform_stock_count
+     WHERE item_uid = $1 AND count_date <= $2::date AND source <> 'opening_balance'
+     ORDER BY count_date DESC, id DESC
+     LIMIT 1`,
+    [itemUid, asAt],
+  );
+  const row = r.rows[0];
+  return row ? { date: String(row.count_date), source: row.source as CountSource } : null;
+}
+
+/**
+ * The comparison for one item page: MYOB's on hand read now, beside the
+ * location total the location module read now, plus the last count.
+ */
+export async function itemLocationReconciliation(params: {
+  itemUid: string;
+  loc: LocationTotal;
+  dashboardOnHand: number | null;
+  /** When the dashboard's figure was worked out (the item set is shared for 30 s). */
+  dashboardAsOf?: string | null;
+  anchorDate: string | null;
+  anchorSource: string | null;
+  asAt: string;
+}): Promise<LocationReconciliation> {
+  const [myob, lastCount] = await Promise.all([
+    getPool().query(
+      `SELECT qty_on_hand::float8 AS myob_on_hand, quantities_as_of FROM myob_items WHERE uid = $1`,
+      [params.itemUid],
+    ),
+    lastPhysicalCount(params.itemUid, params.asAt),
+  ]);
+  const row = myob.rows[0];
+  const myobAsOf = row?.quantities_as_of ? new Date(row.quantities_as_of).toISOString() : null;
+  return reconcileLocationTotal({
+    loc: params.loc,
+    myobOnHand: row?.myob_on_hand == null ? null : Number(row.myob_on_hand),
+    myobAsOf,
+    dashboardOnHand: params.dashboardOnHand,
+    dashboardAsOf: params.dashboardAsOf ?? null,
+    asAt: params.asAt,
+    today: businessToday(),
+    anchorDate: params.anchorDate,
+    anchorSource: params.anchorSource,
+    lastCount,
+  });
+}
+
+/**
+ * Every item's location standing at once (the Inventory table's checks and the
+ * Locations page): MYOB's on hand read here, judged by locationStanding.
+ */
+export async function locationStandings(
+  items: Map<string, Pick<LocationTotal, "hasData" | "rows">>,
+): Promise<Map<string, { status: LocationDataStatus; holdsStock: boolean }>> {
+  const r = await getPool().query(
+    `SELECT uid, qty_on_hand::float8 AS myob_on_hand FROM myob_items WHERE uid = ANY($1)`,
+    [[...items.keys()]],
+  );
+  const myob = new Map<string, number | null>(
+    r.rows.map((row) => [String(row.uid), row.myob_on_hand == null ? null : Number(row.myob_on_hand)]),
+  );
+  const out = new Map<string, { status: LocationDataStatus; holdsStock: boolean }>();
+  for (const [uid, loc] of items) out.set(uid, locationStanding(loc, myob.get(uid) ?? null));
+  return out;
+}

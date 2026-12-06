@@ -6,6 +6,7 @@ import type { CompanyConnection } from "../myob/types.js";
 import { getActiveConnection } from "../store/connections.js";
 import { ensureInsightsSchema } from "./schema.js";
 import { completeFetch, planRemoval, previousAbsent, type ReconcileSpec, type ReconcileStats } from "./reconcile.js";
+import { itemDefaultLocations, lineAccount, lineLocationUid, locationExtras } from "./locationFields.js";
 import { establishOpeningBalance, onOrderBelowMyobNow, snapshotPositions } from "../insights/ledger.js";
 
 type Raw = Record<string, unknown>;
@@ -252,15 +253,22 @@ const ENTITIES: EntitySpec[] = [
       insertRows(
         client,
         "myob_locations",
-        ["uid", "identifier", "name", "is_active"],
-        items.map((l) => [
-          str(l.UID),
-          str(l.Identifier),
-          str(l.Name),
-          bool(l.IsActive),
-        ]),
+        // can_sell and notes from 1.21 (plan A2.9): Allied's own descriptions.
+        ["uid", "identifier", "name", "is_active", "can_sell", "notes"],
+        items.map((l) => {
+          const extras = locationExtras(l);
+          return [
+            str(l.UID),
+            str(l.Identifier),
+            str(l.Name),
+            bool(l.IsActive),
+            extras.canSell,
+            extras.notes,
+          ];
+        }),
         `ON CONFLICT (uid) DO UPDATE SET identifier = EXCLUDED.identifier,
-          name = EXCLUDED.name, is_active = EXCLUDED.is_active, synced_at = NOW()`,
+          name = EXCLUDED.name, is_active = EXCLUDED.is_active,
+          can_sell = EXCLUDED.can_sell, notes = EXCLUDED.notes, synced_at = NOW()`,
       ),
   },
   {
@@ -294,6 +302,8 @@ const ENTITIES: EntitySpec[] = [
         "base_selling_price", "min_level", "reorder_qty",
         "primary_supplier_uid", "primary_supplier_name", "supplier_item_number",
         "product_type", "product_finish", "bin_location", "location_details",
+        // 1.21 (plan A2.9): the picking location and the receive location.
+        "default_sell_location_uid", "default_receive_location_uid",
         "quantities_as_of", "last_modified", "raw",
       ];
       const rows = items.map((it) => {
@@ -309,6 +319,7 @@ const ENTITIES: EntitySpec[] = [
         const supplier = ref(
           restock.Supplier ?? restock.PrimarySupplier ?? restock.PrimaryVendor,
         );
+        const defaults = itemDefaultLocations(it);
         return [
           str(it.UID),
           str(it.Number),
@@ -335,6 +346,8 @@ const ENTITIES: EntitySpec[] = [
           customValue(it.CustomList2),
           customValue(it.CustomList3),
           it.LocationDetails ? JSON.stringify(it.LocationDetails) : null,
+          defaults.sell,
+          defaults.receive,
           new Date().toISOString(),
           str(it.LastModified),
           JSON.stringify(it),
@@ -403,11 +416,12 @@ const ENTITIES: EntitySpec[] = [
         lineTable: "myob_sale_invoice_lines",
         lineColumns: [
           "invoice_uid", "idx", "item_uid", "qty", "unit_price", "total", "description",
+          "location_uid",
         ],
         lineRows: (d) =>
           transactionLines(d).map((l, i) => [
             str(d.UID), i, ref(l.Item).uid, lineQty(l), num(l.UnitPrice),
-            num(l.Total), str(l.Description),
+            num(l.Total), str(l.Description), lineLocationUid(l),
           ]),
       }),
   },
@@ -443,11 +457,12 @@ const ENTITIES: EntitySpec[] = [
         lineTable: "myob_sale_order_lines",
         lineColumns: [
           "order_uid", "idx", "item_uid", "qty", "unit_price", "total", "description",
+          "location_uid",
         ],
         lineRows: (d) =>
           transactionLines(d).map((l, i) => [
             str(d.UID), i, ref(l.Item).uid, lineQty(l), num(l.UnitPrice),
-            num(l.Total), str(l.Description),
+            num(l.Total), str(l.Description), lineLocationUid(l),
           ]),
       }),
   },
@@ -476,11 +491,12 @@ const ENTITIES: EntitySpec[] = [
         lineTable: "myob_purchase_bill_lines",
         lineColumns: [
           "bill_uid", "idx", "item_uid", "qty", "unit_price", "total", "description",
+          "location_uid",
         ],
         lineRows: (d) =>
           transactionLines(d).map((l, i) => [
             str(d.UID), i, ref(l.Item).uid, lineQty(l), num(l.UnitPrice),
-            num(l.Total), str(l.Description),
+            num(l.Total), str(l.Description), lineLocationUid(l),
           ]),
       }),
   },
@@ -534,10 +550,11 @@ const ENTITIES: EntitySpec[] = [
           str(d.Memo), str(d.LastModified),
         ],
         lineTable: "myob_build_lines",
-        lineColumns: ["build_uid", "idx", "item_uid", "qty", "unit_cost"],
+        lineColumns: ["build_uid", "idx", "item_uid", "qty", "unit_cost", "location_uid"],
         lineRows: (d) =>
           transactionLines(d).map((l, i) => [
             str(d.UID), i, ref(l.Item).uid, num(l.Quantity), num(l.UnitCost),
+            lineLocationUid(l),
           ]),
       }),
   },
@@ -551,18 +568,25 @@ const ENTITIES: EntitySpec[] = [
         client,
         docs,
         headerTable: "myob_adjustments",
-        headerColumns: ["uid", "number", "date", "memo", "last_modified"],
+        // raw from 1.21 (plan A2.9): the adjustment as MYOB sent it.
+        headerColumns: ["uid", "number", "date", "memo", "last_modified", "raw"],
         headerRow: (d) => [
           str(d.UID), str(d.Number) ?? str(d.DisplayID), str(d.Date),
-          str(d.Memo), str(d.LastModified),
+          str(d.Memo), str(d.LastModified), JSON.stringify(d),
         ],
         lineTable: "myob_adjustment_lines",
-        lineColumns: ["adjustment_uid", "idx", "item_uid", "qty", "unit_cost", "memo"],
+        lineColumns: [
+          "adjustment_uid", "idx", "item_uid", "qty", "unit_cost", "memo",
+          "location_uid", "account_uid", "account_display_id",
+        ],
         lineRows: (d) =>
-          transactionLines(d).map((l, i) => [
-            str(d.UID), i, ref(l.Item).uid, num(l.Quantity), num(l.UnitCost),
-            str(l.Memo),
-          ]),
+          transactionLines(d).map((l, i) => {
+            const account = lineAccount(l);
+            return [
+              str(d.UID), i, ref(l.Item).uid, num(l.Quantity), num(l.UnitCost),
+              str(l.Memo), lineLocationUid(l), account.uid, account.displayId,
+            ];
+          }),
       }),
   },
 ];

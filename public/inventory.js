@@ -21,6 +21,8 @@
 export const INVENTORY_DEFAULTS = Object.freeze({
   q: "", filter: "all", region: "", sort: "risk", dir: "", page: 1,
   productType: "", productFinish: "", tag: "",
+  // A location's uid (1.21): only items linked to it, with their quantity there.
+  location: "",
 });
 
 /** The Inventory address for a view state; a default is left out of it. */
@@ -34,6 +36,7 @@ export function inventoryHashFor(state) {
   if (state.productType) p.set("productType", state.productType);
   if (state.productFinish) p.set("productFinish", state.productFinish);
   if (state.tag) p.set("tag", state.tag);
+  if (state.location) p.set("location", state.location);
   if (state.page > 1) p.set("page", String(state.page));
   const qs = p.toString();
   return `#/inventory${qs ? `?${qs}` : ""}`;
