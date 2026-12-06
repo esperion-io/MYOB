@@ -21,6 +21,8 @@ export const VIEW_PERMISSION = Object.freeze({
   item: "inventory",
   // MYOB's locations and what each holds (1.21): part of Inventory, no tick of its own.
   locations: "inventory",
+  // MYOB's AutoBuilds and their recipes (1.22): part of Inventory too, read only.
+  autobuild: "inventory",
   products: "products",
   suppliers: "suppliers",
   purchasing: "purchasing",

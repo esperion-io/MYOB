@@ -356,6 +356,7 @@ GET /api/insights/divergence → admin
 GET /api/insights/positions.csv → overview
 GET /api/insights/locations → inventory
 GET /api/insights/locations/items → inventory
+GET /api/insights/autobuild → inventory
 GET /api/insights/facets → inventory|purchasing
 POST /api/insights/items/:uid/tags → tags
 DELETE /api/insights/items/:uid/tags → tags
@@ -401,7 +402,7 @@ GET /api/dashboard/summary → admin
 test("the route table: every route the server registers, and the rule on each", () => {
   const table = routeTable(MOUNTS).map((row) => `${row.method} ${row.path} → ${row.rule}`);
   assert.deepEqual(table, ROUTES);
-  assert.equal(table.filter((line) => line.includes("/api/insights/")).length, 65, "the dashboard's own routes, all 65");
+  assert.equal(table.filter((line) => line.includes("/api/insights/")).length, 66, "the dashboard's own routes, all 66");
   // The boot check passes on the routers as they are.
   assertRouteTable(MOUNTS, AHEAD);
 });
@@ -642,7 +643,8 @@ test("each route's own rule decides: a new staff login reads Inventory and item 
   for (const who of [staff, warehouse]) {
     // The Inventory list, an item page and everything it draws: the item, its suppliers, its kit, its ledger, the filters.
     // From 1.21 MYOB's locations too: the Locations page and one location's items (or an aisle's).
-    for (const path of ["/items", "/items/uid-1", "/items/uid-1/suppliers", "/kits/uid-1", "/ledger/uid-1", "/facets", "/sync/status", "/locations", "/locations/items?location=loc-1", "/locations/items?aisle=A"]) {
+    // From 1.22 the AutoBuild page, its search and its extra kinds: read only, part of Inventory.
+    for (const path of ["/items", "/items/uid-1", "/items/uid-1/suppliers", "/kits/uid-1", "/ledger/uid-1", "/facets", "/sync/status", "/locations", "/locations/items?location=loc-1", "/locations/items?aisle=A", "/autobuild", "/autobuild?q=N12S16&include=builds,allied"]) {
       await reaches(get(who, path), `staff GET ${path}`);
     }
     // /items/match is Purchasing's, and is declared ahead of /items/:uid, so it is not read as an item called "match".
@@ -663,6 +665,7 @@ test("each route's own rule decides: a new staff login reads Inventory and item 
   await refused(get(buyer, "/items"), "but not the Inventory list its tick turned off");
   await refused(get(buyer, "/locations"), "nor the Locations page, which is part of Inventory");
   await refused(get(buyer, "/locations/items?location=loc-1"), "nor a location's items");
+  await refused(get(buyer, "/autobuild"), "nor the AutoBuild page, which is part of Inventory too");
   await refused(get(buyer, "/min-stock.csv"), "nor an export that is for admins");
   await refused(post(buyer, "/items/uid-1/suppliers"), "nor an item edit");
 
@@ -2671,7 +2674,7 @@ test("the routers, as written: every route line carries its rule, and the new on
   const route = /^\s*(?:\w+R|r)outer\.(get|post|put|patch|delete|all)\(/;
 
   const insights = lines("src/routes/insights.ts", route);
-  assert.equal(insights.length, 63, "62 written out (1.21 added GET /locations and /locations/items), and the one inside itemAction that registers three");
+  assert.equal(insights.length, 64, "63 written out (1.21 added GET /locations and /locations/items, 1.22 GET /autobuild), and the one inside itemAction that registers three");
   for (const line of insights) assert.match(line, /^\s*insightsRouter\.\w+\((?:"[^"]+"|path), can\("/, line);
   const src = read("src/routes/insights.ts");
   // protect comes straight after the stale-tab check and before the first route: 401, 409, 403.

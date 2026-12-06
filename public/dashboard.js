@@ -70,6 +70,27 @@ import {
   previewGroups,
   reconcileLines,
 } from "./locations.js";
+import {
+  AUTOBUILD_EXTRA_KINDS,
+  AUTOBUILD_SORTS,
+  RECIPE_KIND_LABEL,
+  autobuildHashFor,
+  batchNoteText,
+  buildableText,
+  componentFlagWords,
+  componentLocationModel,
+  componentMatchText,
+  includedKindsText,
+  lineSource,
+  myobFormText,
+  parseAutobuildQuery,
+  recipeQty,
+  repeatText,
+  sortAutobuildRows,
+  structureInOrder,
+  untickedKindsText,
+  usedInPathText,
+} from "./autobuild.js";
 
 /*
  * Which version this tab is running, and what each version changed (1.0).
@@ -87,9 +108,36 @@ import {
  * its entry, marked `withdrawn: "<the version that withdrew it>"`, so the list
  * still explains what was live on a given day.
  */
-const UI_VERSION = "1.21.0";
+const UI_VERSION = "1.22.0";
 
 const RELEASES = [
+  {
+    version: "1.22.0",
+    // Set to the ship date when it ships (planned Fri 29 Jan 2027 with the staff-view tidy-up, plan §10 R4;
+    // it is read-only, so any normal release window will do).
+    date: "2027-01-29",
+    stage: "Stage 24: AutoBuild visibility",
+    title: "AutoBuild: MYOB's recipes, where the parts are, what each goes into",
+    summary: "A new AutoBuild page lists every item on MYOB's Auto-Build list: how many one batch makes, how many the parts allow and where it is kept. Type a component's code to see every AutoBuild that uses it. Item pages show MYOB's recipe.",
+    numbersChanged: false,
+    changes: [
+      "AutoBuild (new page, for everyone with Inventory): every item MYOB builds from a recipe, with how many one batch makes (\"Makes 11\"), its components and sub-assemblies, its free stock, how many the parts allow now and with sub-assemblies built first, whether it is made here or may also be bought complete, and its default location. Click a column to sort.",
+      "Search it by an item's code or name, or type a component's full code: BN16100G lists every AutoBuild that uses it, directly or inside a sub-assembly, and says which way (\"uses BN16100G in BP16100G\").",
+      "Two ticks add the kits MYOB has no recipe for: those known only from builds MYOB recorded, and those Allied entered on Products & BOM.",
+      "A recipe that names a component missing from MYOB's item list is still listed, marked Incomplete recipe, with no buildable figure.",
+      "Item pages: an AutoBuild (MYOB recipe) badge at the top, and MYOB's recipe in MYOB's own form above the components (\"Makes 11 · uses 1 × 3THR20G\"). Each component shows MYOB's quantity for one batch beside what the dashboard counts per item, to four decimals, and its default location with MYOB's quantity there.",
+      "Where a component's default location holds less than one batch takes, a note says where its stock is: \"Default BC2: empty · BH5: 500. One MYOB batch takes 11. Check where the build will draw from.\"",
+      "Every line says where it comes from: MYOB's recipe, a line MYOB's recipe doesn't list but builds used (\"seen in 4 builds\"), or a line Allied entered, with both quantities where Allied's replaces MYOB's. A component MYOB lists twice shows both of MYOB's quantities, and which one the dashboard counts.",
+      "Used in on an item page has a switch to show every product the item ends up in, at every level, with the way there (\"in BP16100G, which is in DSG100100P\").",
+      "Full structure on an item page now lists each part under the sub-assembly it belongs to (it could show a part under the line above it), with its default location.",
+      "Products & BOM now says MYOB's AutoBuild recipe is where most recipes come from, and its last column, Recipe source, labels an item with an MYOB recipe AutoBuild (MYOB recipe) rather than Derived.",
+      "Wherever a recipe line was labelled Derived with a percentage, it now says how many builds it was seen in (\"Seen in 4 builds\"), with the confidence on hover, the same words on every page.",
+      "Buildable is described as built \"from free stock\" everywhere it said \"from parts on hand\": the figure has always counted free stock (on hand less committed).",
+      "Products & BOM's recipe import says what each line will replace when saved: MYOB's quantity, or the quantity seen in builds.",
+    ],
+    numbers: "None. Free stock, buildable, demand, cover, suggestions and the exports are exactly as before. The AutoBuild page shows the same buildable figures as Products & BOM and the item pages for the same date; only a recipe naming an item missing from MYOB shows — instead (there are none today). Default locations are MYOB's own figures, as at the last sync, and feed no other figure.",
+    check: "Open AutoBuild and type BN16100G: every AutoBuild using it is listed, with the way (\"uses BN16100G in BP16100G\"). Open one: the top of its components says what one MYOB batch makes and uses, and each component shows its default location.",
+  },
   {
     version: "1.21.0",
     // The ship date: pushed on the evening of Sun 6 Dec 2026 NZ (plan §10: R2, by Fri 18 Dec 2026).
@@ -606,8 +654,8 @@ const TERMS = {
   },
   kit_available: {
     label: "Total available",
-    short: "Complete kits on the shelf, plus how many more you could build from parts on hand.",
-    long: "Two numbers added together: kits already made up and sitting on the shelf, and how many more the parts on hand would allow. Kits on the shelf get used first — whether the kit is sold on its own or goes into something bigger — so only what is left over pulls on parts. This total is never added up across products, because kits share parts: four of Allied's M12x40 kits draw on the same screws and nuts, so adding their buildable figures would count the same parts four times.",
+    short: "Complete kits on the shelf, plus how many more you could build from the parts' free stock.",
+    long: "Two numbers added together: kits already made up and sitting on the shelf, and how many more the parts' free stock (on hand − committed, across all locations) would allow. Kits on the shelf get used first — whether the kit is sold on its own or goes into something bigger — so only what is left over pulls on parts. This total is never added up across products, because kits share parts: four of Allied's M12x40 kits draw on the same screws and nuts, so adding their buildable figures would count the same parts four times.",
   },
   build_vs_buy: {
     label: "Build vs buy",
@@ -695,9 +743,9 @@ const TERMS = {
     long: "NZ / Australia / China / Overseas — other. Derived automatically from the supplier's MYOB address country and overridable on the Suppliers page. Marked ·auto when it came from the address rather than a person.",
   },
   bom_source: {
-    label: "Relationship source",
-    short: "Whether a product's recipe was observed from MYOB builds or entered by Allied.",
-    long: "Derived rows are observed from MYOB build transactions, with confidence growing as more builds agree. Allied-entered rows always win, and the derived quantity they override stays visible so disagreements are not hidden.",
+    label: "Recipe source",
+    short: "Where each line of a product's recipe comes from: MYOB's recipe, Allied, or the builds MYOB recorded.",
+    long: "MYOB's own recipe (its Bill of Materials: the items on MYOB's Auto-Build list) comes first. A line Allied enter on Products & BOM replaces MYOB's quantity for that part, or adds a part. Lines seen in the builds MYOB recorded are labelled \"Seen in N builds\": they are the whole recipe for a kit MYOB has no recipe for, and they add any part some builds used beside MYOB's recipe. Where an Allied line replaces one seen in builds, the quantity the builds showed stays visible, so disagreements are not hidden.",
   },
   buildable: {
     label: "Buildable now",
@@ -936,6 +984,10 @@ const orderItemOpen = new Set();
 let orderItemRows = new Map();
 const orderItemDetails = new Map();
 const prodState = { q: "", page: 1 };
+// The AutoBuild page (1.22): search, the extra kinds ticked, and the column it is sorted by.
+const abState = { q: "", include: [], sort: "item", dir: "asc" };
+let abData = null;
+let abSeq = 0;
 const supState = { q: "" };
 
 const REGION_TONE = { NZ: "ok", Australia: "warn", China: "brand" };
@@ -2478,6 +2530,8 @@ function route() {
     item: () => renderItem(arg),
     // 1.21: MYOB's locations, one location (#/locations/<uid>), or an aisle to print.
     locations: () => renderLocations(arg ?? "", query),
+    // 1.22: MYOB's AutoBuilds, searched by item or by a component's code (#/autobuild?q=N12S16).
+    autobuild: () => renderAutobuild(query),
     products: renderProducts,
     suppliers: renderSuppliers,
     purchasing: () => renderPurchasing(arg),
@@ -2544,6 +2598,8 @@ const VIEWS_USING_WINDOW = new Set([
   "purchasing",
   "products",
   "suppliers",
+  // 1.22: free stock and buildable are at the selected date, as on Products & BOM.
+  "autobuild",
 ]);
 
 /*
@@ -3855,9 +3911,10 @@ function sourceBadge(source, confidence, buildCount, shadowedQty, shadowedBuilds
   if (source === "user") {
     // A user row supersedes any derived observation for the same pair. Show
     // the disagreement rather than hiding it.
+    // 1.22: worded as the recipe panel words it (one label per concept).
     const note =
       shadowedQty != null
-        ? `<br /><span class="muted" title="MYOB builds observed a different quantity">overrides derived ${qty(shadowedQty)}${
+        ? `<br /><span class="muted" title="MYOB builds observed a different quantity">replaces ${qty(shadowedQty)} seen in builds${
             shadowedBuilds ? ` (${shadowedBuilds} build${shadowedBuilds === 1 ? "" : "s"})` : ""
           }</span>`
         : "";
@@ -3868,8 +3925,10 @@ function sourceBadge(source, confidence, buildCount, shadowedQty, shadowedBuilds
     // source that covers pre-packed kits, which never produce a build.
     return `<span class="badge ok" title="MYOB's own Bill of Materials for this product">MYOB recipe</span>`;
   }
+  // 1.22: "Seen in N builds", as the recipe panel and the AutoBuild page say it; the confidence stays on hover.
   const pct = Math.round((confidence ?? 0) * 100);
-  return `<span class="badge idle" title="Derived from ${buildCount} MYOB build transaction(s)">Derived · ${pct}%</span>`;
+  const n = Number(buildCount ?? 0);
+  return `<span class="badge idle" title="Known from ${n} MYOB build transaction${n === 1 ? "" : "s"}. Confidence ${pct}%: it grows with each build that agrees.">Seen in ${n} build${n === 1 ? "" : "s"}</span>`;
 }
 
 /** Buildability: from stock as it sits, and including building sub-assemblies. */
@@ -4514,6 +4573,239 @@ function locationGroupHtml(g, single) {
   </section>`;
 }
 
+/* ---------- 1.22: AutoBuild (plan Part B: B1, B3, B5) ---------- */
+
+/** Keep the address in step with the search and filter, so Back and a bookmark land on the same list. */
+function syncAutobuildUrl() {
+  if (!location.hash.startsWith("#/autobuild")) return;
+  const next = autobuildHashFor(abState);
+  if (location.hash === next) return;
+  suppressRoute = true;
+  history.replaceState({}, "", next);
+  setTimeout(() => (suppressRoute = false), 0);
+}
+
+/**
+ * The AutoBuild page (plan B1): every item on MYOB's Auto-Build list, with the
+ * kits seen only in builds and Allied-entered kits a tick away. Read only:
+ * no edit controls and no import, which stay on Products & BOM.
+ */
+async function renderAutobuild(query) {
+  Object.assign(abState, parseAutobuildQuery(query));
+  abData = null;
+  main.innerHTML = `
+    ${historicalNotice()}
+    <div class="page-head">
+      <div>
+        <h1>AutoBuild</h1>
+        <p class="page-sub">Items MYOB builds from a recipe (MYOB's Auto-Build list): how many one batch makes, how many the
+        components' free stock allows, where each item is kept, and what it is made of. Open one for its recipe, with where each
+        component is kept. Type a component's full code to list every AutoBuild that uses it. Read only: nothing here builds
+        anything in MYOB or changes a recipe.</p>
+      </div>
+    </div>
+    <div class="toolbar">
+      <input type="search" id="ab-q" placeholder="Item code or name, or a component's full code…" value="${esc(abState.q)}" />
+      ${AUTOBUILD_EXTRA_KINDS.map(
+        (k) => `<label class="check-inline" title="${esc(k.title)}"><input type="checkbox" data-ab-kind="${esc(k.key)}"
+          ${abState.include.includes(k.key) ? "checked" : ""} /> ${esc(k.tick)}
+          <span class="muted" data-ab-count="${esc(k.key)}"></span></label>`,
+      ).join("")}
+    </div>
+    <div id="ab-table"><p class="loading">Loading AutoBuilds…</p></div>`;
+  const q = document.getElementById("ab-q");
+  let debounce;
+  q.addEventListener("input", () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      abState.q = q.value;
+      syncAutobuildUrl();
+      loadAutobuildTable();
+    }, 300);
+  });
+  main.querySelectorAll("[data-ab-kind]").forEach((box) =>
+    box.addEventListener("change", () => {
+      abState.include = [...main.querySelectorAll("[data-ab-kind]:checked")].map((b) => b.dataset.abKind);
+      syncAutobuildUrl();
+      loadAutobuildTable();
+    }),
+  );
+  await loadAutobuildTable();
+}
+
+async function loadAutobuildTable() {
+  const container = document.getElementById("ab-table");
+  if (!container) return;
+  // Only the newest request draws: an older answer arriving late never replaces a newer search.
+  const seq = ++abSeq;
+  const params = new URLSearchParams();
+  if (abState.q.trim()) params.set("q", abState.q.trim());
+  if (abState.include.length) params.set("include", abState.include.join(","));
+  container.classList.add("ab-loading");
+  let data;
+  try {
+    data = await fetchJson(withWindow(`/api/insights/autobuild${params.toString() ? `?${params}` : ""}`));
+  } catch (err) {
+    // Only the newest request speaks, and a failure says so in place of the list, never behind an old one.
+    if (seq !== abSeq || !document.getElementById("ab-table")) return;
+    container.classList.remove("ab-loading");
+    abData = null;
+    container.innerHTML = `<div class="notice fail">The AutoBuild list could not be loaded: ${esc(err.message)}</div>`;
+    return;
+  }
+  if (seq !== abSeq || !document.getElementById("ab-table")) return;
+  container.classList.remove("ab-loading");
+  abData = data;
+  drawAutobuildTable();
+}
+
+/** Sortable header for the AutoBuild table: click to sort, click again to flip. */
+function abSortTh(key, label, cls = "", tip = "") {
+  const active = abState.sort === key;
+  const arrow = active ? (abState.dir === "asc" ? "▲" : "▼") : "";
+  return `<th class="${cls} sortable${active ? " sorted" : ""}" data-ab-sort="${esc(key)}"
+    title="${esc(`${tip ? `${tip} · ` : ""}Click to sort`)}"
+    aria-sort="${active ? (abState.dir === "asc" ? "ascending" : "descending") : "none"}"
+    ><span class="th-inner">${label}<span class="sort-arrow">${arrow}</span></span></th>`;
+}
+
+/** The buying policy in use (kit_form), worded as on Products & BOM, with Allied's override marked. */
+function policyCellHtml(policy) {
+  if (!policy) return '<span class="muted">—</span>';
+  const [label, tone] = KIT_FORM_LABEL[policy.form] ?? ["—", "idle"];
+  return `<span class="badge ${tone}">${esc(label)}</span>${
+    policy.overridden ? ' <span class="badge idle" title="Set by Allied, overriding what the bills say">set</span>' : ""
+  }`;
+}
+
+function drawAutobuildTable() {
+  const container = document.getElementById("ab-table");
+  const data = abData;
+  if (!container || !data) return;
+  for (const k of AUTOBUILD_EXTRA_KINDS) {
+    const el = main.querySelector(`[data-ab-count="${k.key}"]`);
+    if (el) el.textContent = `(${qty(data.counts?.[k.key] ?? 0)})`;
+  }
+  const rows = sortAutobuildRows(data.rows, abState.sort, abState.dir);
+  const comp = data.component;
+  const when = isHistorical() ? `as at ${dateFmt(data.window?.asAt)}` : "today";
+  const kindsShown = includedKindsText(data.include) ? ` ${includedKindsText(data.include)}` : "";
+  const listed = data.q || data.include.length > 1
+    ? `${qty(rows.length)} ${rows.length === 1 ? "item" : "items"}${data.q ? ` matching &ldquo;${esc(data.q)}&rdquo;` : ""}${kindsShown} · `
+    : "";
+  const summary = `${listed}${qty(data.counts?.myob ?? 0)} items on MYOB's Auto-Build list · free stock and buildable ${esc(when)} ·
+    default locations are MYOB location figures, ${esc(asAtWords(data.locationsAsOf))}${isHistorical() ? " (today's: MYOB keeps no location history)" : ""}`;
+  const unticked = untickedKindsText(data.include, data.counts);
+  const uses = comp ? comp.direct + comp.through : 0;
+  // Rows a component search lists because their own code or name holds the text ("4" is also in many codes).
+  const byText = comp ? rows.filter((r) => r.match?.by !== "component").length : 0;
+  const byTextNote = byText
+    ? byText === 1
+      ? ` The ${uses ? "other " : ""}item below matches &ldquo;${esc(data.q)}&rdquo; in its code, name or description.`
+      : ` The ${uses ? "other " : ""}${qty(byText)} items below match &ldquo;${esc(data.q)}&rdquo; in their code, name or description.`
+    : "";
+  const compNote = comp
+    ? `<p class="hint ab-component"><strong>${esc(comp.number ?? "")}</strong> ${esc(comp.name ?? "")}${
+        comp.known === false ? " (not in MYOB's item list)" : ""
+      }: ${
+        comp.inAnyRecipe === false
+          ? "it isn't in any recipe the dashboard counts, so no AutoBuild uses it."
+          : uses === 0
+          ? `no AutoBuild listed uses it (sub-assemblies followed up to ${qty(data.maxDepth)} levels).${unticked ? ` ${esc(unticked)}` : ""}`
+          : `used in ${qty(uses)} of the items listed${
+              comp.through === 0
+                ? comp.direct === 1 ? ", directly" : ", all directly"
+                : comp.direct === 0
+                  ? `, all through a sub-assembly`
+                  : `, ${qty(comp.direct)} directly and ${qty(comp.through)} through a sub-assembly`
+            } (sub-assemblies followed up to ${qty(data.maxDepth)} levels).`
+      }${byTextNote}${comp.known === false ? "" : ` <a href="#/item/${esc(comp.uid)}">Open ${esc(comp.number ?? "it")}</a>`}</p>`
+    : "";
+  const badges = (r) =>
+    [
+      r.kind !== "myob" ? `<span class="badge idle">${esc(RECIPE_KIND_LABEL[r.kind] ?? r.kind)}</span>` : "",
+      r.incomplete
+        ? `<span class="badge warn" title="A line of its recipe names a component missing from MYOB's item list, so no buildable figure is given">Incomplete recipe</span>`
+        : "",
+      r.isActive === false ? '<span class="badge warn">Inactive in MYOB</span>' : "",
+      r.flags?.inactive ? `<span class="badge warn" title="Components inactive in MYOB">${qty(r.flags.inactive)} component${r.flags.inactive === 1 ? "" : "s"} inactive</span>` : "",
+      r.flags?.notStocked ? `<span class="badge idle" title="Components that are not stocked items in MYOB">${qty(r.flags.notStocked)} not stocked</span>` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  const deepCellAb = (r) => {
+    if (r.incomplete || r.buildableDeep == null) return `<span class="muted" title="${r.incomplete ? "Incomplete recipe: no figure" : "No figure"}">—</span>`;
+    return r.buildableDeep > (r.buildable ?? 0)
+      ? `<strong class="deep-v" title="Building its sub-assemblies first allows more">${qty(r.buildableDeep)}</strong>`
+      : `<span class="muted" title="The same as buildable now">${qty(r.buildableDeep)}</span>`;
+  };
+  // A recognised component that nothing listed uses is already said above the list; no second message.
+  const empty = data.q
+    ? comp
+      ? ""
+      : `No AutoBuild matches &ldquo;${esc(data.q)}&rdquo;.${unticked ? ` ${esc(unticked)}` : ""} To list every AutoBuild that uses a component, type its full code.`
+    : "No items with a recipe of this kind.";
+  container.innerHTML = `
+    <p class="view-summary">${summary}</p>
+    ${compNote}
+    ${
+      rows.length
+        ? `<div class="table-wrap"><table class="ab-list">
+            <thead><tr>
+              ${abSortTh("item", "Item")}
+              ${abSortTh("makes", "Makes", "num", "How many one MYOB batch makes (MYOB's Quantity to build)")}
+              ${abSortTh("components", "Components", "num", "Lines in the dashboard's recipe")}
+              ${abSortTh("sub", "Sub-assemblies", "num", "Components that have a recipe of their own")}
+              ${abSortTh("free", "Free stock", "num", "On hand − committed, of the item itself")}
+              ${abSortTh("buildable", "Buildable now", "num", "How many the components' free stock allows, as they sit: free stock across all locations, using the dashboard's recipe")}
+              ${abSortTh("deep", "With sub-builds", "num", "Counting sub-assemblies that could be built from their own components first, from free stock across all locations")}
+              ${abSortTh("policy", esc(TERMS.kit_form.label), "", TERMS.kit_form.short)}
+              ${abSortTh("location", "Default location", "", "The item's default location in MYOB; hover for every location and MYOB's quantity there")}
+            </tr></thead>
+            <tbody>${rows
+              .map((r) => {
+                const how = componentMatchText(r.match, comp?.number);
+                return `<tr class="rowlink" data-uid="${esc(r.uid)}">
+                  <td><a href="#/item/${esc(r.uid)}"><strong>${esc(r.number ?? "—")}</strong></a> ${badges(r)}
+                    <br /><span class="muted">${esc((r.name ?? "").slice(0, 60))}</span>${how ? `<br /><span class="ab-how">${esc(how)}</span>` : ""}</td>
+                  <td class="num">${r.makes == null ? '<span class="muted">—</span>' : esc(recipeQty(r.makes))}</td>
+                  <td class="num">${qty(r.components)}${
+                    r.extraLines ? `<br /><span class="muted" title="Lines the dashboard counts that MYOB's recipe doesn't list">${qty(r.extraLines)} not in MYOB's</span>` : ""
+                  }</td>
+                  <td class="num">${r.subAssemblies ? qty(r.subAssemblies) : '<span class="muted">0</span>'}</td>
+                  <td class="num${r.freeStock != null && r.freeStock < 0 ? " neg" : ""}">${qty(r.freeStock)}</td>
+                  <td class="num">${r.incomplete || r.buildable == null ? `<span class="muted" title="${r.incomplete ? "Incomplete recipe: no figure" : "No figure"}">—</span>` : esc(buildableText(r.buildable, r, qty))}</td>
+                  <td class="num">${deepCellAb(r)}</td>
+                  <td class="nowrap">${policyCellHtml(r.policy)}</td>
+                  <td>${componentLocationHtml(r.location, { unavailable: data.locationsAsOf == null && r.location == null })}</td>
+                </tr>`;
+              })
+              .join("")}</tbody>
+          </table></div>
+          <p class="hint">Buildable is worked out from the components' free stock across all locations, using the dashboard's recipe.
+          It is per item and never added up across items: kits that share a component draw on the same stock. Each figure is
+          the one Products &amp; BOM and the item's page show for the same date.</p>`
+        : empty ? `<p class="muted">${empty}</p>` : ""
+    }`;
+  container.querySelectorAll("th[data-ab-sort]").forEach((th) =>
+    th.addEventListener("click", () => {
+      const key = th.dataset.abSort;
+      if (abState.sort === key) abState.dir = abState.dir === "asc" ? "desc" : "asc";
+      else {
+        abState.sort = key;
+        abState.dir = AUTOBUILD_SORTS[key]?.dir ?? "asc";
+      }
+      drawAutobuildTable();
+    }),
+  );
+  container.querySelectorAll("tr.rowlink").forEach((tr) =>
+    tr.addEventListener("click", (e) => {
+      if (e.target.closest("a")) return;
+      location.hash = `#/item/${tr.dataset.uid}`;
+    }),
+  );
+}
+
 /* ---------- 1.21: where the stock is, on the item page (plan A2.1, A2.2, A2.6, A2.7) ---------- */
 
 /** "as at 5 Dec 2026, 5:45 pm" in NZ time, for a source's last read from MYOB. */
@@ -4714,6 +5006,228 @@ function movementGroupsPanelHtml(d) {
   </section>`;
 }
 
+/* ---------- 1.22: the recipe and "Used in" on the item page (plan B2, B4) ---------- */
+
+/** The "AutoBuild (MYOB recipe)" badge at the top of an item page (plan B2(a)), opening it on the AutoBuild page. */
+function autobuildBadgeHtml(d) {
+  if (d.recipe?.kind !== "myob") return "";
+  const title = "MYOB has a recipe for this item: it is on MYOB's Auto-Build list";
+  return viewAllowed("autobuild", session?.can)
+    ? `<a class="badge ok" href="${esc(autobuildHashFor({ q: d.item?.number ?? "" }))}" title="${esc(`${title}. Open it on the AutoBuild page`)}">${esc(RECIPE_KIND_LABEL.myob)}</a>`
+    : `<span class="badge ok" title="${esc(title)}">${esc(RECIPE_KIND_LABEL.myob)}</span>`;
+}
+
+/** The full structure under the components, as before 1.22: every level, quantities multiplied down. */
+function fullStructureHtml(d, i, fmt = qty, locations = null) {
+  if (!d.buildability?.multiLevel) return "";
+  // 1.22 (plan B2): every level's components with their default location, when the server sends them.
+  const where = locations && typeof locations === "object";
+  return `<h3 class="sub-h">Full structure (${d.buildability.maxDepth} levels)</h3>
+     <p class="hint">Quantities are per one ${esc(i.number ?? "unit")}, multiplied down through each level.</p>
+     <div class="table-wrap"><table>
+       <thead><tr><th>Component</th><th class="num">Qty per parent</th><th class="num">Qty per ${esc(i.number ?? "unit")}</th><th class="num">Free stock</th>${where ? "<th>Default location</th>" : ""}</tr></thead>
+       <tbody>${structureInOrder(d.componentTree)
+         .map(
+           (t) => `<tr>
+             <td style="padding-left:${0.5 + (t.depth - 1) * 1.1}rem">
+               ${t.depth > 1 ? '<span class="muted">└ </span>' : ""}${itemLink(t.component_uid, t.number ?? "—")}
+               ${t.has_children ? '<span class="badge idle">sub-assembly</span>' : ""}
+               <br /><span class="muted" style="padding-left:${t.depth > 1 ? 1 : 0}rem">${esc((t.name ?? "").slice(0, 38))}</span>
+             </td>
+             <td class="num">${esc(fmt(t.qty_per))}</td>
+             <td class="num"><strong>${esc(fmt(t.qty_total))}</strong></td>
+             <td class="num">${qty(t.stock_free)}</td>
+             ${where ? `<td>${componentLocationHtml(locations[t.component_uid] ?? null)}</td>` : ""}
+           </tr>`,
+         )
+         .join("")}</tbody>
+     </table></div>`;
+}
+
+/** The components panel as it was before 1.22: drawn when the server sends no recipe (an older server, or a read that failed). */
+function componentsPanelBodyHtml(d, i) {
+  if (!d.components.length) return '<p class="muted">No component relationships observed for this item.</p>';
+  return `${buildabilityHtml(d.buildability)}
+    <div class="table-wrap"><table>
+    <thead><tr><th>Component</th><th class="num">Qty per</th><th class="num">Free stock</th><th class="num">Builds</th><th>Source</th></tr></thead>
+    <tbody>${d.components
+      .map(
+        (c) => `<tr>
+          <td>${itemLink(c.uid, `${c.number ?? "—"}`)}<br /><span class="muted">${esc((c.name ?? "").slice(0, 40))}</span></td>
+          <td class="num">${qty(c.qty_per)}</td>
+          <td class="num">${qty(c.stock_free)}</td>
+          <td class="num">${c.qty_per > 0 ? qty(Math.floor(Math.max(c.stock_free ?? 0, 0) / c.qty_per)) : "—"}</td>
+          <td>${sourceBadge(c.source, c.confidence, c.build_count, c.shadowed_derived_qty, c.shadowed_build_count)}</td>
+        </tr>`,
+      )
+      .join("")}</tbody>
+  </table></div>
+  ${fullStructureHtml(d, i)}`;
+}
+
+/** A component's location cell: its default location and MYOB's quantity there, how many more, by A2's rules. */
+function componentLocationHtml(location, why = {}) {
+  const m = componentLocationModel(location, qty, why);
+  return `<span class="loc-code${m.noDefault ? " no-default" : ""}${m.tone === "neg" ? " neg" : ""}${m.tone === "muted" ? " muted" : ""}" title="${esc(m.title)}">${esc(m.main)}</span>${
+    m.more > 0 ? ` <span class="muted">+${m.more} more</span>` : ""
+  }${m.noDefault && m.main !== "—" && m.main !== "none" && m.main !== "location data missing" ? '<br /><span class="badge warn" title="MYOB holds this item at a location but no default location is set">no default</span>' : ""}`;
+}
+
+/**
+ * The recipe, line by line (plan B2, B4): MYOB's form at the top ("Makes 11 ·
+ * uses 1 × 3THR20G"), then every line with MYOB's quantity for one batch, what
+ * the dashboard uses per item, free stock, where the component is kept and
+ * where the line comes from. Lines MYOB's recipe doesn't list are labelled;
+ * none is hidden, and none is left out of the figures (B4 only labels).
+ */
+function recipePanelHtml(d, i) {
+  const r = d.recipe;
+  const myob = r.kind === "myob";
+  const head = myob
+    ? `<p class="recipe-head"><span class="badge ok">${esc(RECIPE_KIND_LABEL.myob)}</span> <strong>${esc(myobFormText(r.makes, r.lines))}</strong></p>`
+    : `<p class="recipe-head"><span class="badge idle">${esc(RECIPE_KIND_LABEL[r.kind] ?? r.kind)}</span> Not on MYOB's Auto-Build list: ${
+        r.kind === "allied" ? "Allied entered what it is made of." : "what it is made of comes from builds MYOB recorded."
+      }</p>`;
+  const notes = [];
+  if (r.incomplete)
+    notes.push(`<div class="notice warn">MYOB's recipe names a component that isn't in MYOB's item list (marked below).
+      The buildable figures can't count that line, so don't rely on them until the recipe is fixed in MYOB.</div>`);
+  if (myob && (r.extraLines || r.alliedOverrides)) {
+    const parts = [];
+    if (r.extraLines) parts.push(`${r.extraLines} line${r.extraLines === 1 ? "" : "s"} MYOB's recipe doesn't list`);
+    if (r.alliedOverrides) parts.push(`${r.alliedOverrides} MYOB quantit${r.alliedOverrides === 1 ? "y" : "ies"} replaced by an Allied-entered row`);
+    const one = (r.extraLines || 0) + (r.alliedOverrides || 0) === 1;
+    notes.push(`<p class="hint recipe-blend">The dashboard's recipe for this item isn't only MYOB's: ${esc(parts.join(", and "))}.
+      ${one ? "It is labelled below, and it counts" : "They are labelled below, and they count"} in the dashboard's buildable figures like MYOB's lines do.</p>`);
+  }
+  const cols = myob ? 7 : 6;
+  const rows = r.lines
+    .map((l) => {
+      const src = lineSource(l, r.kind);
+      const flags = componentFlagWords(l.flags)
+        .map((w) => `<span class="badge warn">${esc(w)}</span>`)
+        .join(" ");
+      const name = l.flags.includes("missing")
+        ? `<strong>${esc(l.number ?? "—")}</strong>`
+        : itemLink(l.componentUid, l.number ?? "—");
+      const notesRow = [repeatText(l), batchNoteText(l, recipeQty)].filter(Boolean);
+      const cls = [l.counts ? "" : "recipe-uncounted", notesRow.length ? "has-note" : ""].filter(Boolean).join(" ");
+      return `<tr${cls ? ` class="${cls}"` : ""}>
+          <td>${name}${l.subComponents ? ' <span class="badge idle">sub-assembly</span>' : ""}${flags ? ` ${flags}` : ""}
+            <br /><span class="muted">${esc((l.name ?? "").slice(0, 40))}</span></td>
+          ${myob ? `<td class="num">${l.inMyob ? `${esc(recipeQty(l.myobQty))}${l.myobQtys.length > 1 ? ` <span class="badge warn" title="${esc(repeatText(l))}">listed ${l.myobQtys.length}×</span>` : ""}` : '<span class="muted">—</span>'}</td>` : ""}
+          <td class="num">${
+            l.qtyPer == null
+              ? '<span class="muted" title="Not in the dashboard\'s recipe, so not counted">—</span>'
+              : l.counts
+                ? esc(recipeQty(l.qtyPer))
+                : `<span class="muted" title="Not counted in the buildable figures">${esc(recipeQty(l.qtyPer))}</span>`
+          }</td>
+          <td class="num${l.freeStock != null && l.freeStock < 0 ? " neg" : ""}">${qty(l.freeStock)}</td>
+          <td class="num">${l.builds == null ? '<span class="muted">—</span>' : qty(l.builds)}</td>
+          <td>${componentLocationHtml(l.location, { missing: l.flags.includes("missing"), unavailable: r.locationsRead === false })}</td>
+          <td><span class="badge ${esc(src.tone)}" title="${esc(src.title)}">${esc(src.label)}</span></td>
+        </tr>${
+          notesRow.length
+            ? `<tr class="recipe-note"><td colspan="${cols}"><span class="muted">${notesRow.map((n) => esc(n)).join("<br />")}</span></td></tr>`
+            : ""
+        }`;
+    })
+    .join("");
+  const uncounted = r.lines.filter((l) => !l.counts).length;
+  return `${head}
+    ${notes.join("")}
+    ${
+      r.incomplete
+        ? '<p class="hint">Buildable: <strong>—</strong> (incomplete recipe), as on the AutoBuild page.</p>'
+        : `${buildabilityHtml(d.buildability)}
+    <p class="hint">Buildable is worked out from free stock across all locations, using the dashboard's recipe (${uncounted ? "the lines below that aren't faded" : "every line below"}).</p>`
+    }
+    <div class="table-wrap"><table class="recipe-table">
+      <thead><tr>
+        <th>Component</th>
+        ${myob ? `<th class="num" title="MYOB's quantity for one batch, as MYOB's recipe states it">MYOB recipe<br /><span class="muted">per batch of ${esc(recipeQty(r.makes))}</span></th>` : ""}
+        <th class="num" title="What the dashboard counts for one ${esc(i.number ?? "item")}">Per item</th>
+        <th class="num">Free stock</th>
+        <th class="num" title="How many the component's free stock alone allows">Builds</th>
+        <th title="The component's default location and MYOB's quantity there; hover for every location">Default location</th>
+        <th>Source</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+    <p class="hint">${
+      uncounted
+        ? `Every line above that isn't faded counts in the dashboard's buildable figures, and in the potential pack pull a component's page shows; a faded line doesn't (${uncounted === 1 ? "its component isn't" : "their components aren't"} in MYOB's item list, or the quantity is 0).`
+        : "Every line above counts in the dashboard's buildable figures, and in the potential pack pull a component's page shows."
+    }
+      A component's demand comes from the builds MYOB records, not from this recipe.
+      ${
+        r.locationsRead === false
+          ? "MYOB's location figures could not be read just now."
+          : `Locations are MYOB location figures, ${esc(asAtWords(r.locationsAsOf))}${isHistorical() ? " (today's: MYOB keeps no location history)" : ""}.`
+      }</p>
+    ${fullStructureHtml(d, i, recipeQty, r.structureLocations ?? null)}`;
+}
+
+/**
+ * "Used in" as before, plus (1.22, plan B2(e)) a switch to every product the
+ * item ends up in, at every level up to six, each with the way there.
+ */
+function usedInPanelHtml(d) {
+  const direct = d.whereUsed.length
+    ? `<div class="table-wrap"><table>
+      <thead><tr><th>Product</th><th class="num">Qty per</th><th class="num">Product free stock</th><th>Source</th></tr></thead>
+      <tbody>${d.whereUsed
+        .map(
+          (p) => `<tr>
+            <td>${itemLink(p.uid, `${p.number ?? "—"}`)}<br /><span class="muted">${esc((p.name ?? "").slice(0, 40))}</span>
+              ${p.used_higher ? '<br /><span class="badge idle">also a component</span>' : ""}</td>
+            <td class="num">${esc(recipeQty(p.qty_per))}</td>
+            <td class="num">${qty(p.stock_free)}</td>
+            <td>${sourceBadge(p.source, p.confidence, p.build_count)}</td>
+          </tr>`,
+        )
+        .join("")}</tbody>
+    </table></div>`
+    : '<p class="muted">Not used in any tracked finished product.</p>';
+  const all = Array.isArray(d.usedInAll) ? d.usedInAll : [];
+  const deeper = all.filter((a) => a.depth > 1).length;
+  if (!deeper) return `<section class="panel" id="item-used-in"><h2>Used in (finished products)</h2>${direct}</section>`;
+  const levels = Math.max(...all.map((a) => a.depth));
+  return `<section class="panel" id="item-used-in">
+    <h2>Used in (finished products)</h2>
+    <label class="check-inline used-in-switch"><input type="checkbox" id="used-in-levels" />
+      Show all levels: ${qty(all.length)} products, ${qty(deeper)} of them through a sub-assembly (up to ${levels} levels up)</label>
+    <div id="used-in-direct">${direct}</div>
+    <div id="used-in-all" hidden>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Product</th><th>How</th><th class="num">Levels up</th></tr></thead>
+        <tbody>${all
+          .map(
+            (a) => `<tr>
+              <td>${itemLink(a.uid, a.number ?? "—")}${a.autobuild ? ` <span class="badge ok" title="MYOB has a recipe for it: it is on MYOB's Auto-Build list">${esc(RECIPE_KIND_LABEL.myob)}</span>` : ""}${
+                a.isActive === false ? ' <span class="badge warn">Inactive in MYOB</span>' : ""
+              }<br /><span class="muted">${esc((a.name ?? "").slice(0, 40))}</span></td>
+              <td>${esc(usedInPathText(a))}</td>
+              <td class="num">${qty(a.depth)}</td>
+            </tr>`,
+          )
+          .join("")}</tbody>
+      </table></div>
+      <p class="hint">Each product once, by its shortest way there, up to six levels.</p>
+    </div>
+  </section>`;
+}
+
+function wireUsedInLevels() {
+  const box = document.getElementById("used-in-levels");
+  if (!box) return;
+  box.addEventListener("change", () => {
+    document.getElementById("used-in-direct").hidden = box.checked;
+    document.getElementById("used-in-all").hidden = !box.checked;
+  });
+}
+
 async function renderItem(uid) {
   main.innerHTML = '<p class="loading">Loading item…</p>';
   const d = await fetchJson(withWindow(`/api/insights/items/${encodeURIComponent(uid)}`));
@@ -4729,6 +5243,7 @@ async function renderItem(uid) {
       <p class="page-sub">
         ${riskPill(i.risk.score)} ${flagChips(i.flags)}
         ${i.isActive === false ? '<span class="badge warn">Inactive in MYOB</span>' : ""}
+        ${autobuildBadgeHtml(d)}
       </p>
     </div>
 
@@ -4901,73 +5416,12 @@ async function renderItem(uid) {
           }
         </section>
 
-        <section class="panel">
+        <section class="panel" id="item-components">
           <h2>Components (this product uses)</h2>
-          ${
-            d.components.length
-              ? `${buildabilityHtml(d.buildability)}
-                <div class="table-wrap"><table>
-                <thead><tr><th>Component</th><th class="num">Qty per</th><th class="num">Free stock</th><th class="num">Builds</th><th>Source</th></tr></thead>
-                <tbody>${d.components
-                  .map(
-                    (c) => `<tr>
-                      <td>${itemLink(c.uid, `${c.number ?? "—"}`)}<br /><span class="muted">${esc((c.name ?? "").slice(0, 40))}</span></td>
-                      <td class="num">${qty(c.qty_per)}</td>
-                      <td class="num">${qty(c.stock_free)}</td>
-                      <td class="num">${c.qty_per > 0 ? qty(Math.floor(Math.max(c.stock_free ?? 0, 0) / c.qty_per)) : "—"}</td>
-                      <td>${sourceBadge(c.source, c.confidence, c.build_count, c.shadowed_derived_qty, c.shadowed_build_count)}</td>
-                    </tr>`,
-                  )
-                  .join("")}</tbody>
-              </table></div>
-              ${
-                d.buildability?.multiLevel
-                  ? `<h3 class="sub-h">Full structure (${d.buildability.maxDepth} levels)</h3>
-                     <p class="hint">Quantities are per one ${esc(i.number ?? "unit")}, multiplied down through each level.</p>
-                     <div class="table-wrap"><table>
-                       <thead><tr><th>Component</th><th class="num">Qty per parent</th><th class="num">Qty per ${esc(i.number ?? "unit")}</th><th class="num">Free stock</th></tr></thead>
-                       <tbody>${d.componentTree
-                         .map(
-                           (t) => `<tr>
-                             <td style="padding-left:${0.5 + (t.depth - 1) * 1.1}rem">
-                               ${t.depth > 1 ? '<span class="muted">└ </span>' : ""}${itemLink(t.component_uid, t.number ?? "—")}
-                               ${t.has_children ? '<span class="badge idle">sub-assembly</span>' : ""}
-                               <br /><span class="muted" style="padding-left:${t.depth > 1 ? 1 : 0}rem">${esc((t.name ?? "").slice(0, 38))}</span>
-                             </td>
-                             <td class="num">${qty(t.qty_per)}</td>
-                             <td class="num"><strong>${qty(t.qty_total)}</strong></td>
-                             <td class="num">${qty(t.stock_free)}</td>
-                           </tr>`,
-                         )
-                         .join("")}</tbody>
-                     </table></div>`
-                  : ""
-              }`
-              : '<p class="muted">No component relationships observed for this item.</p>'
-          }
+          ${d.recipe ? recipePanelHtml(d, i) : componentsPanelBodyHtml(d, i)}
         </section>
 
-        <section class="panel">
-          <h2>Used in (finished products)</h2>
-          ${
-            d.whereUsed.length
-              ? `<div class="table-wrap"><table>
-                <thead><tr><th>Product</th><th class="num">Qty per</th><th class="num">Product free stock</th><th>Source</th></tr></thead>
-                <tbody>${d.whereUsed
-                  .map(
-                    (p) => `<tr>
-                      <td>${itemLink(p.uid, `${p.number ?? "—"}`)}<br /><span class="muted">${esc((p.name ?? "").slice(0, 40))}</span>
-                        ${p.used_higher ? '<br /><span class="badge idle">also a component</span>' : ""}</td>
-                      <td class="num">${qty(p.qty_per)}</td>
-                      <td class="num">${qty(p.stock_free)}</td>
-                      <td>${sourceBadge(p.source, p.confidence, p.build_count)}</td>
-                    </tr>`,
-                  )
-                  .join("")}</tbody>
-              </table></div>`
-              : '<p class="muted">Not used in any tracked finished product.</p>'
-          }
-        </section>
+        ${usedInPanelHtml(d)}
 
         <section class="panel" id="item-tags">
           <h2>Tags</h2>
@@ -5014,6 +5468,7 @@ async function renderItem(uid) {
     ),
   );
 
+  wireUsedInLevels();
   renderItemTags(uid, d.item.tags ?? []);
   loadItemLedger(uid);
   loadItemSuppliers(uid);
@@ -5084,7 +5539,7 @@ function drawItemKit(body, d) {
       <span class="avail-op">+</span>
       <div class="avail-cell">
         <span class="avail-v">${qty(k.buildableNow)}</span>
-        <span class="avail-k">more you could build from parts on hand</span>
+        <span class="avail-k">more you could build from free stock</span>
       </div>
       <span class="avail-op">=</span>
       <div class="avail-cell is-total">
@@ -5104,7 +5559,7 @@ function drawItemKit(body, d) {
                      k.subAssemblyCount === 1
                        ? "a part it needs is out of stock — but that part is made here too"
                        : "parts it needs are out of stock — but those parts are made here too"
-                   }, and there is enough on hand to make ${qty(k.buildableDeep)}.`
+                   }, and there is enough free stock to make ${qty(k.buildableDeep)}.`
                  : `Counting every layer down to raw components, not just the sub-assemblies
                     sitting on the shelf.`
              }
@@ -5533,8 +5988,10 @@ async function renderProducts() {
     <div class="page-head">
       <div>
         <h1>Products &amp; BOM</h1>
-        <p class="page-sub">Finished products and their observed composition. Relationships are derived from MYOB build
-        transactions (with confidence) or entered by Allied staff — the source is always shown.</p>
+        <p class="page-sub">Finished products and what they are made of. The recipe is MYOB's own AutoBuild recipe (its Bill of
+        Materials) where MYOB has one, plus any part some builds used that MYOB's recipe doesn't list (labelled); otherwise it
+        comes from the builds MYOB recorded, or Allied staff entered it.
+        Where each line comes from is always shown. Staff see MYOB's AutoBuilds, read only, on the AutoBuild page.</p>
       </div>
     </div>
     <div class="toolbar">
@@ -5637,7 +6094,7 @@ async function runBomImport(commit) {
       body: JSON.stringify({ rows, commit }),
     });
 
-    const actionLabel = { new: "New", update: "Update", override_derived: "Overrides derived" };
+    const actionLabel = { new: "New", update: "Update", override_myob: "Replaces MYOB's quantity", override_derived: "Replaces a line seen in builds" };
     preview.innerHTML = `
       <div class="table-wrap"><table>
         <thead><tr><th>#</th><th>Parent</th><th>Component</th><th class="num">Qty per</th><th>Result</th></tr></thead>
@@ -5651,7 +6108,7 @@ async function runBomImport(commit) {
                 <td class="num">${Number.isFinite(r.qtyPer) ? qty(r.qtyPer) : "—"}</td>
                 <td>${
                   r.status === "ok"
-                    ? `<span class="badge ${r.action === "override_derived" ? "warn" : "ok"}">${actionLabel[r.action] ?? "OK"}</span> <span class="muted">${esc(r.detail)}</span>`
+                    ? `<span class="badge ${r.action === "override_derived" || r.action === "override_myob" ? "warn" : "ok"}">${actionLabel[r.action] ?? "OK"}</span> <span class="muted">${esc(r.detail)}</span>`
                     : `<span class="badge fail">Rejected</span> <span class="muted">${esc(r.detail)}</span>`
                 }</td>
               </tr>`,
@@ -5767,6 +6224,30 @@ function productSourcedCell(p) {
   }`;
 }
 
+/*
+ * Where a product's recipe comes from (1.22). An MYOB recipe used to read
+ * "Derived · 100%+" here, because its lines carry full confidence; it now says
+ * MYOB recipe, as the item page and the AutoBuild page do. A server from
+ * before 1.22 sends no has_myob_rows, and the cell reads as it did.
+ */
+function productRecipeSourceCell(p) {
+  if (p.has_myob_rows) {
+    const extra = [p.has_user_rows ? "Allied-entered rows" : "", p.has_derived_rows ? "lines seen in builds" : ""].filter(Boolean);
+    return `<span class="badge ok" title="MYOB's own recipe (its Bill of Materials): the item is on MYOB's Auto-Build list">${esc(RECIPE_KIND_LABEL.myob)}</span>${
+      extra.length ? `<br /><span class="muted" title="Lines MYOB's recipe doesn't list, or Allied's quantity in place of MYOB's">+ ${esc(extra.join(" and "))}</span>` : ""
+    }`;
+  }
+  // A server from before 1.22 sends no has_myob_rows: the old words, as it drew them.
+  if (p.has_myob_rows === undefined) {
+    return p.has_user_rows
+      ? '<span class="badge brand">Includes user rows</span>'
+      : `<span class="badge idle">Derived · ${Math.round((p.min_confidence ?? 0) * 100)}%+</span>`;
+  }
+  return p.has_user_rows
+    ? `<span class="badge brand">${esc(RECIPE_KIND_LABEL.allied)}</span>`
+    : `<span class="badge idle" title="Confidence ${Math.round((p.min_confidence ?? 0) * 100)}% or more: it grows with each build that agrees">${esc(RECIPE_KIND_LABEL.builds)}</span>`;
+}
+
 function productBuildCostCell(p) {
   if (!p.build_cost) return '<span class="muted">—</span>';
   // "Cheaper" is only meaningful against a real price from a real bill.
@@ -5812,7 +6293,7 @@ async function loadKitAvailability() {
         <div class="fs-cell"><span class="fs-v">${qty(s.kitsOnHand)}</span>
           <span class="fs-k">complete kits on the shelf, across ${qty(s.kitsWithRecipe)} kit products</span></div>
         <div class="fs-cell"><span class="fs-v">${qty(s.kitsWithBuildable)}</span>
-          <span class="fs-k">of those could have more built from parts on hand</span></div>
+          <span class="fs-k">of those could have more built from free stock</span></div>
         <div class="fs-cell"><span class="fs-v">${qty(s.kitsBlockedBySubAssembly ?? 0)}</span>
           <span class="fs-k">read zero, but only because a part they need must be built first</span></div>
         <div class="fs-cell"><span class="fs-v">${qty(s.boughtFromSupplier)}</span>
@@ -5911,7 +6392,7 @@ async function loadProductsTable() {
         <th class="num">Free stock</th><th class="num">Sold ${data.window.windowMonths}m</th>
         <th class="num">Buildable</th>${th("kit_available", "Total available", "num")}
         ${th("build_vs_buy", "Buy each", "num")}<th class="num">Build each</th>
-        <th>Confidence</th>
+        <th>Recipe source</th>
       </tr></thead>
       <tbody>
         ${
@@ -5936,11 +6417,7 @@ async function loadProductsTable() {
                     }</td>
                     <td class="num">${p.buy_price ? price(p.buy_price) : '<span class="muted" title="Never bought complete, so there is no purchase price">—</span>'}</td>
                     <td class="num">${productBuildCostCell(p)}</td>
-                    <td>${
-                      p.has_user_rows
-                        ? '<span class="badge brand">Includes user rows</span>'
-                        : `<span class="badge idle">Derived · ${Math.round((p.min_confidence ?? 0) * 100)}%+</span>`
-                    }</td>
+                    <td>${productRecipeSourceCell(p)}</td>
                   </tr>`,
                 )
                 .join("")
@@ -6427,8 +6904,8 @@ async function renderData() {
         <p class="hint" style="margin-top:0.6rem">Transaction history from ${esc(d.settings.syncSince ?? `${d.settings.syncWindowDays} days ago`)} ·
         stock quantities re-read in full every sync, never filtered by MYOB's LastModified.</p>
         <p class="hint">Recipes in use: <strong>${qty(d.counts?.bom_effective)}</strong> across
-        ${qty(d.counts?.bom_parents)} products. Where each came from, after Allied-entered beats
-        MYOB beats derived — on file: MYOB ${qty(d.counts?.bom_myob)} · derived from builds
+        ${qty(d.counts?.bom_parents)} products. Where each came from (Allied-entered first, then MYOB's
+        recipe, then lines seen in builds) — on file: MYOB ${qty(d.counts?.bom_myob)} · seen in builds
         ${qty(d.counts?.bom_derived)} · Allied-entered ${qty(d.counts?.bom_user)}.</p>
       </section>
 
@@ -6559,10 +7036,11 @@ async function renderData() {
         The as-at date moves it too: pick an earlier date and the test runs over the year up to that date. An
         item is only ever one of the two — the lists never overlap.</dd>
         <dt>Product recipes</dt>
-        <dd>MYOB's own Bill of Materials is read directly from the item master and covers auto-build products,
-        which never appear as build transactions. Recipes are also derived from MYOB build transactions with a
-        single finished item, with confidence growing as more builds corroborate them; anything MYOB does not
-        record can still be entered by hand.</dd>
+        <dd>MYOB's own recipe (its Bill of Materials) is read from each item and covers the items on MYOB's
+        Auto-Build list; it is the main source. Recipes are also worked out from MYOB build transactions with a
+        single finished item ("Seen in N builds", more certain as more builds agree): the whole recipe for a kit
+        MYOB has no recipe for, plus any part some builds used beside MYOB's recipe. Anything MYOB does not
+        record can be entered by hand on Products &amp; BOM.</dd>
         <dt>Minimum stock levels</dt>
         <dd>Allied's own, set under Purchasing › Minimum stock review: average monthly consumption over a chosen
         window (6, 12 or 18 months) × the supplier's lead time in months — the stock needed to see out the wait

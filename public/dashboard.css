@@ -1716,3 +1716,21 @@ tbody.move-group + tbody.move-group tr:first-child td { border-top: 1px solid va
 /* A line's location stays on one line; the memo beside it wraps instead. */
 tbody.move-group td:nth-child(5) { white-space: nowrap; }
 tbody.move-group tr.move-head td:nth-child(5) { white-space: normal; min-width: 9rem; }
+
+/* AutoBuild (1.22, plan Part B): the page's list and the item page's recipe. */
+.ab-list .ab-how { font-size: 0.78rem; color: var(--brand); }
+#ab-q { min-width: 52ch; }
+/* A note under a table: clear of its last rule (".panel .hint" pulls a note up under a heading). */
+.panel :is(.table-wrap, .explain) + .hint { margin-top: 0.5rem; }
+.ab-component { margin: 0 0 0.6rem; }
+.recipe-head { margin: 0 0 0.5rem; }
+.recipe-head strong { font-variant-numeric: tabular-nums; }
+.recipe-table tr.recipe-note td { border-top: none; padding-top: 0; font-size: 0.78rem; }
+/* The note belongs to the row above it: no rule between them. */
+.recipe-table tr.has-note td { border-bottom: none; }
+#ab-table.ab-loading { opacity: 0.55; transition: opacity 0.15s; }
+.recipe-table tr.recipe-uncounted td { opacity: 0.75; }
+.recipe-table .loc-code.neg { color: var(--fail); }
+.recipe-table .loc-code.muted { font-weight: 400; color: var(--muted); }
+a.badge { text-decoration: none; }
+.used-in-switch { margin: 0 0 0.5rem; }

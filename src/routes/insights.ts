@@ -27,6 +27,7 @@ import {
 } from "../insights/cart.js";
 import {
   addUserBom,
+  autobuildList,
   bomBlindspots,
   bomImport,
   dataStatus,
@@ -836,6 +837,30 @@ insightsRouter.get("/locations/items", can("inventory"), async (req, res) => {
       return;
     }
     res.json(answer);
+  } catch (err) {
+    send500(res, err);
+  }
+});
+
+/*
+ * AutoBuild (1.22, plan B1, B3): every item with an MYOB AutoBuild recipe,
+ * and on request (include=builds,allied) the kits seen only in builds and the
+ * Allied-entered kits. Products & BOM's own figures at the selected date, the
+ * item's default location (MYOB location figures, today's), and with q a
+ * search by item, or by a component's code through every level. Read only,
+ * part of Inventory: no tick of its own, no edits and no import (those stay on
+ * Products & BOM).
+ */
+insightsRouter.get("/autobuild", can("inventory"), async (req, res) => {
+  if (!requireDb(res)) return;
+  try {
+    res.json(
+      await autobuildList({
+        q: typeof req.query.q === "string" ? req.query.q : undefined,
+        include: typeof req.query.include === "string" ? req.query.include : undefined,
+        ...windowParams(req),
+      }),
+    );
   } catch (err) {
     send500(res, err);
   }

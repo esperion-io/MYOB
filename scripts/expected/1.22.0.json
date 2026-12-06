@@ -1,0 +1,28 @@
+{
+  "version": "1.22.0",
+  "stage": "Stage 24: AutoBuild visibility",
+  "note": "1.22 adds the AutoBuild page and, on item pages, the recipe line by line and Used in at every level, and moves no existing figure: every key 1.21 sent is sent unchanged, items.csv and every other CSV is identical, and the overview, cart, suppliers, divergence, kit and items list captures must not differ at all. Added on an item page: recipe (MYOB's recipe in MYOB's form, every line of the dashboard's recipe labelled by where it comes from, each component's free stock at the date, its default location and MYOB's quantity there, and the default-location note; null for an item with no recipe) and usedInAll (every product the item ends up in, up to six levels, by its shortest way there; [] when none). components, whereUsed and buildability are left exactly as they were, and componentTree gains only path on each row, so the panels a tab from before 1.22 draws are unchanged. GET /api/insights/autobuild is new and is not captured in this release (main would refuse it and fail the baseline). /products is not captured either; its only change is two added keys per row, has_myob_rows and has_derived_rows (the source label), checked separately: see reviewed.",
+  "reviewed": "Checked on 8 Dec 2026 (00:00-05:30 NZ) on the local copy refreshed that night (production as of 00:01 NZ, last sync 7 Dec 23:45 NZ; B0 profile re-run: 499 MYOB recipes, 1,285 lines, 23 with 34 lines MYOB's recipe doesn't list, 0 repeated components now that Allied fixed SGMSKT) through the local preview on port 3112, GET only, after two independent review rounds (an audit of plan §6 and an adversarial review of its fixes; every finding verified; the fixes are in this commit): main (1.21.0, 76b6ca3) as captures/20261208-main-76b6ca3, then this tree as captures/20261208c-1.22: 43 differences (recipe and usedInAll on the 15 watched item pages, componentTree path on the 12 tree rows of the 4 watched kits, sync-status release.version), 43 allowed, 0 not allowed; the overview, cart, CSVs, suppliers, divergence, items list and all 91 kit pages do not differ. None of the watched items has a multi-level recipe, so the depth-first drawing was checked in the browser instead (DSG400P, DSG100100P). Rollback: this tree restarted after 1.23 had booted on the same copy (captures/20261208c-1.22-rollback) gives 0 differences against the first capture. /products every page, main against this tree: 513 rows each, same order, no difference once has_myob_rows and has_derived_rows are taken out. Plan B1 acceptance on this tree: default list 499 = COUNT(DISTINCT parent_uid) FROM myob_item_bom; with both ticks 513; for all 513 buildable, with sub-builds, components, free stock and sub-assemblies equal Products & BOM's and the item page's; usedInAll equals the Inventory Used in count. In the browser as a staff login: the ticks read 'Also kits seen only in builds' and 'Also Allied-entered kits'; BN16100G lists 6 (BP16100G directly, 5 'uses BN16100G in BP16100G'). Earlier runs: 6 Dec (31 allowed, before the review fixes), 7 Dec, and 8 Dec after the first review (43). Re-take the captures if the tree changes before the deploy.",
+  "allow": [
+    {
+      "file": "sync-status.json",
+      "path": "release",
+      "why": "every deploy reports its own version (1.21.0 -> 1.22.0) and commit"
+    },
+    {
+      "file": "*",
+      "path": "recipe",
+      "why": "new on item pages (plan B2, B4): the item's recipe line by line, MYOB's lines first with MYOB's quantity for one batch, every other line labelled (not in MYOB's recipe, seen in N builds; added by Allied; Allied's quantity in place of MYOB's), each component's free stock at the date, its default location and MYOB's quantity there (MYOB location figures, as at the last sync), and whether the default holds less than one MYOB batch takes"
+    },
+    {
+      "file": "*",
+      "path": "usedInAll",
+      "why": "new on item pages (plan B2(e)): every product the item ends up in, up to six levels, each by its shortest way there; whereUsed (the direct list) is unchanged"
+    },
+    {
+      "file": "*",
+      "path": "componentTree[*].path",
+      "why": "added on item pages (review fix, 8 Dec 2026): each Full structure row's path from the item down to the part, so the page draws each part under its own sub-assembly; the rows, their order and their figures are unchanged"
+    }
+  ]
+}

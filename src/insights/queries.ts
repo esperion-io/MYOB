@@ -33,6 +33,19 @@ import {
   type LocationCheckKey,
   type LocationIndex,
 } from "./locations.js";
+import {
+  assembleAutobuildList,
+  BOM_MAX_DEPTH,
+  itemRecipeBlock,
+  itemUsedInAll,
+  locationsOrNull,
+  parseInclude,
+  productFiguresOf,
+  readParentsOf,
+  readRecipeItems,
+  readRecipeParents,
+  type ProductFigures,
+} from "./autobuild.js";
 
 /**
  * Analytics over the mirrored MYOB data.
@@ -1909,8 +1922,7 @@ export async function relationships(uid: string, opts?: Partial<DemandWindow>) {
   return relationshipRows(uid, resolveWindow(opts).asAt);
 }
 
-/** Depth cap for BOM explosion; also the cycle guard for malformed data. */
-const BOM_MAX_DEPTH = 6;
+/* Depth cap for BOM explosion, and the cycle guard for malformed data: BOM_MAX_DEPTH, from autobuild.ts (1.22). */
 
 /**
  * Explode a parent through sub-assemblies to its base components.
@@ -1934,7 +1946,7 @@ async function explodeBom(uid: string, asAt: string): Promise<BomTreeRow[]> {
        WHERE t.depth < ${BOM_MAX_DEPTH}
          AND NOT b.component_uid = ANY(t.path)
      )
-     SELECT t.parent_uid, t.component_uid, t.qty_per, t.qty_total, t.depth,
+     SELECT t.parent_uid, t.component_uid, t.qty_per, t.qty_total, t.depth, t.path,
             i.number, i.name,
             COALESCE(p.free_stock, 0)::float8 AS stock_free,
             EXISTS (SELECT 1 FROM effective_bom c WHERE c.parent_uid = t.component_uid) AS has_children
@@ -1950,6 +1962,12 @@ async function explodeBom(uid: string, asAt: string): Promise<BomTreeRow[]> {
 interface BomTreeRow {
   parent_uid: string;
   component_uid: string;
+  /**
+   * The uids from the exploded item down to this component (1.22, additive): the page draws the
+   * Full structure depth first from it, so a part sits under its own sub-assembly. The rows'
+   * order (depth, then quantity) is unchanged.
+   */
+  path: string[];
   number: string | null;
   name: string | null;
   qty_per: number;
@@ -2400,6 +2418,25 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
       }
     : null;
 
+  /*
+   * AutoBuild (1.22, plan B2, B4): the recipe line by line, MYOB's lines first
+   * and every other line labelled, each component with where it is; and every
+   * product the item ends up in, at every level, with the way there. Both are
+   * additions beside components, componentTree and whereUsed, which are left
+   * exactly as they were. A failure costs the addition, never the page.
+   */
+  const [recipe, usedInAll] = await Promise.all([
+    // The full structure's components too, when there is more than one level (B2: each component with its default location).
+    itemRecipeBlock(uid, win.asAt, buildability?.multiLevel ? tree.map((r) => String(r.component_uid)) : []).catch((err: unknown) => {
+      console.error("Item recipe could not be read:", err instanceof Error ? err.message : err);
+      return null;
+    }),
+    itemUsedInAll(uid).catch((err: unknown) => {
+      console.error("Item used-in (all levels) could not be read:", err instanceof Error ? err.message : err);
+      return null;
+    }),
+  ]);
+
   const asAtOf = (...entities: string[]) => {
     const times = freshness.rows
       .filter((r) => entities.includes(String(r.entity)) && r.last_synced_at != null)
@@ -2451,6 +2488,9 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
     componentTree: tree,
     whereUsed: rels.whereUsed,
     buildability,
+    // 1.22, additive (plan B2, B4): the recipe, labelled line by line, and "Used in" at every level.
+    recipe,
+    usedInAll,
     potentialParents: potentialParents.rows,
     freshness: freshness.rows,
     window: win,
@@ -2464,6 +2504,37 @@ export async function productsList(
 ) {
   await ensureInsightsSchema();
   const win = resolveWindow(params);
+  let { rows } = await productRows(win);
+  const q = params.q?.trim().toLowerCase();
+  if (q) {
+    rows = rows.filter((r) =>
+      `${r.number ?? ""} ${r.name ?? ""}`.toLowerCase().includes(q),
+    );
+  }
+  const pageSize = 50;
+  const page = Math.max(params.page ?? 1, 1);
+  return {
+    total: rows.length,
+    page,
+    pageSize,
+    window: win,
+    parents: rows.slice((page - 1) * pageSize, page * pageSize),
+    // Only ~500 of 3,100 items have a recipe, so a search that matches a real
+    // item still comes back empty here. Say which it is rather than leaving
+    // staff to guess whether they mistyped the number.
+    noRecipeMatches:
+      q && rows.length === 0 ? await itemsWithoutRecipe(likeEscape(q)) : [],
+  };
+}
+
+/**
+ * Every recipe parent as Products & BOM shows it, at the window's date: the
+ * one place its figures are worked out. Products & BOM pages and searches
+ * these rows; the AutoBuild list (1.22, plan B1, B5) reads the same rows, so
+ * the two can never show one kit two ways. Split out of productsList in 1.22
+ * with no change to what it computes.
+ */
+async function productRows(win: DemandWindow) {
   const pool = getPool();
   // Stock is read at the selected date and sales over the selected window, the
   // same as every other view. Read from today's position instead, this page
@@ -2474,6 +2545,8 @@ export async function productsList(
              COUNT(*)::int AS component_count,
              MIN(FLOOR(GREATEST(COALESCE(cp.free_stock,0), 0) / NULLIF(b.qty_per,0)))::float8 AS buildable,
              BOOL_OR(b.source = 'user') AS has_user_rows,
+             -- 1.22: whether build-seen lines are in it, for the source label only.
+             BOOL_OR(b.source = 'derived') AS has_derived_rows,
              MIN(b.confidence)::float8 AS min_confidence,
              -- P7: what one costs made from parts, and whether every part is
              -- priced. An incomplete roll-up would make an item look free to
@@ -2486,6 +2559,8 @@ export async function productsList(
       GROUP BY b.parent_uid
     )
     SELECT p.*, i.number, i.name,
+           -- 1.22: MYOB has a recipe for it (it is on MYOB's Auto-Build list), as the AutoBuild page decides it.
+           EXISTS (SELECT 1 FROM myob_item_bom m WHERE m.parent_uid = p.parent_uid) AS has_myob_rows,
            kf.buy_price::float8 AS buy_price,
            kf.form AS kit_form, kf.overridden AS kit_overridden,
            kf.bought_qty::float8 AS bought_qty, kf.built_qty::float8 AS built_qty,
@@ -2532,7 +2607,7 @@ export async function productsList(
   }
   const freeStockOf = (uid: string): number => stock.get(uid) ?? 0;
 
-  let rows = result.rows.map((r) => {
+  const rows = result.rows.map((r) => {
     const uid = String(r.parent_uid);
     const deep = deepBuildable(uid, freeStockOf, graph);
     return {
@@ -2543,25 +2618,62 @@ export async function productsList(
       ).length,
     };
   });
-  const q = params.q?.trim().toLowerCase();
-  if (q) {
-    rows = rows.filter((r) =>
-      `${r.number ?? ""} ${r.name ?? ""}`.toLowerCase().includes(q),
+  return { rows, graph };
+}
+
+/**
+ * The AutoBuild page (1.22, plan B1, B3): every item with an MYOB AutoBuild
+ * recipe, and on request the kits seen only in builds and Allied-entered
+ * kits, with Products & BOM's own figures at the same date (productRows,
+ * unchanged), the item's default location (MYOB location figures, as at the
+ * last sync) and, for a component's code, every AutoBuild that uses it.
+ * Read-only, for everyone with Inventory.
+ */
+export async function autobuildList(params: { q?: string; include?: string } & Partial<DemandWindow>) {
+  await ensureInsightsSchema();
+  const win = resolveWindow(params);
+  const [{ rows }, parents, items, index, parentsOf] = await Promise.all([
+    productRows(win),
+    readRecipeParents(win.asAt),
+    readRecipeItems(),
+    locationsOrNull(),
+    readParentsOf(),
+  ]);
+  const figures = new Map<string, ProductFigures>(rows.map((r) => [String(r.parent_uid), productFiguresOf(r)]));
+  const list = assembleAutobuildList({
+    parents,
+    figures,
+    locationOf: (uid) => (index ? summaryForItem(index, uid) : null),
+    include: parseInclude(params.include),
+    q: params.q,
+    items,
+    parentsOf,
+  });
+  // A search that is an item's full code, when no recipe the dashboard counts uses that item: say so,
+  // rather than "no AutoBuild matches" (the item exists; nothing is built from it). Not for an item that
+  // has a recipe itself (the AutoBuild tag on its page searches its code): it is listed, and that is all.
+  if (params.q?.trim() && !list.component) {
+    const recipeParents = new Set(parents.map((p) => p.uid));
+    // Codes can differ only in case ("DS", a kit, and "Ds"): if any item with this code has a recipe, no note;
+    // otherwise name the one whose code is exactly what was typed, if there is one.
+    const r = await getPool().query(
+      `SELECT uid, number, name FROM myob_items WHERE UPPER(TRIM(number)) = UPPER(TRIM($1)) ORDER BY uid`,
+      [params.q],
     );
+    const typed = params.q.trim();
+    const it = r.rows.some((row) => recipeParents.has(String(row.uid)))
+      ? null
+      : (r.rows.find((row) => String(row.number ?? "").trim() === typed) ?? r.rows[0]);
+    if (it) list.component = { uid: String(it.uid), number: it.number ?? null, name: it.name ?? null, direct: 0, through: 0, inAnyRecipe: false };
   }
-  const pageSize = 50;
-  const page = Math.max(params.page ?? 1, 1);
   return {
-    total: rows.length,
-    page,
-    pageSize,
+    ...list,
+    total: list.rows.length,
+    q: params.q?.trim() ?? "",
     window: win,
-    parents: rows.slice((page - 1) * pageSize, page * pageSize),
-    // Only ~500 of 3,100 items have a recipe, so a search that matches a real
-    // item still comes back empty here. Say which it is rather than leaving
-    // staff to guess whether they mistyped the number.
-    noRecipeMatches:
-      q && rows.length === 0 ? await itemsWithoutRecipe(likeEscape(q)) : [],
+    maxDepth: BOM_MAX_DEPTH,
+    // MYOB's location figures are today's, as at the last sync, whatever the date.
+    locationsAsOf: index?.asOf ?? null,
   };
 }
 
@@ -3278,7 +3390,7 @@ export interface BomImportRowResult {
   component: string;
   qtyPer: number;
   status: "ok" | "error";
-  action: "new" | "update" | "override_derived" | null;
+  action: "new" | "update" | "override_myob" | "override_derived" | null;
   detail: string;
   parentName?: string | null;
   componentName?: string | null;
@@ -3334,6 +3446,13 @@ export async function bomImport(
   );
   const userRows = new Map<string, number>();
   const derivedRows = new Map<string, { qty: number; builds: number }>();
+  // MYOB's own recipe lines: an Allied row for one of these replaces MYOB's quantity (Allied rows come first).
+  const myobPairs = new Map<string, number>();
+  for (const r of (await pool.query(`SELECT parent_uid, component_uid, qty_per::float8 AS qty_per FROM myob_item_bom`)).rows) {
+    myobPairs.set(`${r.parent_uid}|${r.component_uid}`, Number(r.qty_per));
+  }
+  /** A recipe quantity as the recipe shows it: up to four decimals. */
+  const q4 = (n: number) => String(Number(n.toFixed(4)));
   for (const r of existing.rows) {
     const key = `${r.parent_uid}|${r.component_uid}`;
     if (r.source === "user") userRows.set(key, Number(r.qty_per));
@@ -3411,13 +3530,16 @@ export async function bomImport(
         prev === res.qtyPer
           ? "Unchanged (same qty already entered)."
           : `Updates existing Allied row (was ${prev}).`;
+    } else if (myobPairs.has(pairKey)) {
+      res.action = "override_myob";
+      res.detail = `Replaces MYOB's quantity (${q4(myobPairs.get(pairKey)!)} per item); MYOB's recipe itself is not changed.`;
     } else if (derivedRows.has(pairKey)) {
       const d = derivedRows.get(pairKey)!;
       res.action = "override_derived";
-      res.detail = `Overrides derived qty ${d.qty.toFixed(2)} (observed across ${d.builds} build${d.builds === 1 ? "" : "s"}).`;
+      res.detail = `Replaces the quantity seen in builds (${q4(d.qty)} per item, across ${d.builds} build${d.builds === 1 ? "" : "s"}).`;
     } else {
       res.action = "new";
-      res.detail = "New relationship.";
+      res.detail = "New line.";
     }
   }
 
