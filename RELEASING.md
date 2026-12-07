@@ -293,6 +293,36 @@ Part B of the Lot 1 requirements plan (v2.7, 6 Dec 2026): "Staff can see which i
 - **Not in this release** (plan §6, deliberately): running builds or Auto-Build in MYOB, editing recipes, changing how kits are counted (B4 only labels), B6's make-up list (offer at the January feedback session), B7's fix for repeated components (not needed: Allied fixed the one case, SGMSKT, in MYOB on 7 Dec 2026), and "move stock before building" (needs Allied's answer to Q12).
 - **Stage 24 deploy:** see below.
 
+## What 1.23 changed
+
+Plan B4's decision (Anthony, 7 Dec 2026, on the B0 profile): for an item MYOB has a recipe for, the dashboard counts MYOB's own recipe lines and Allied-entered lines only. A line seen in builds that MYOB's recipe doesn't list no longer counts. A number-moving release, on top of 1.22 and shipped on its own evening; the golden diff lists only the fields it moves (scripts/expected/1.23.0.json).
+
+- **Why.** On the 7 Dec copy 23 MYOB recipes carried 35 such lines (18 parts), nearly all a substitute some builds used: another washer (BP24100G used WR24503G in 12 builds beside MYOB's WR24443G), another rod length (SBKIT16450G: 1 m, 2 m and 3 m rods), a nut. Buildable is set by the scarcest line, so the dashboard asked for MYOB's part and the substitute at once and held the kit down.
+- **How: one change to the `effective_bom` view (`src/sync/schema.ts`), rows only.** `platform_bom` rows with `source = 'derived'` are left out when the parent has a row in `myob_item_bom`. Precedence (user, then MYOB, then derived) and the columns are unchanged, so every reader (buildable, the kit rules, Used in, potential pack pull, `kit_form`, Products & BOM, the AutoBuild page) moves together, and a 1.22 boot's `CREATE OR REPLACE VIEW` puts the old rows back. Kits with no MYOB recipe (14) keep every line seen in builds. The lines stay in `platform_bom`.
+- **On screen, the line that explains it.** The item page still lists each such line, faded, with its builds ("Not counted · seen in 12 builds") and one sentence above the table; the AutoBuild page's Components column says "+1 not counted". Item pages add `recipe.seenNotCounted`, `recipe.notCountedLines` (kept apart from `recipe.lines`, which holds what it held in 1.22, so a 1.22 tab never draws one as counted) and `recipe.lines[*].seenQtyPer`; the list adds `seenLines` per row.
+- **Before and after (8 Dec copy, production as of 00:01 NZ, last sync 7 Dec 23:45; captures/20261208c-1.22 and 20261208c-1.23 after the review fixes, 374 differences, all allowed; rollback 0). Stock moves daily, so re-derive it on the day (Stage 25 deploy).**
+
+  | Kit | Buildable now | With sub-builds | Components counted |
+  | :-- | --: | --: | --: |
+  | DSSS100P | 28 → 566 | 28 → 820 | 3 → 2 |
+  | NWK12G | 0 → 325 | 0 → 325 | 3 → 2 |
+  | BP24120G | 2 → 309 | 2 → 309 | 3 → 2 |
+  | DSSS150P | 16 → 283 | 16 → 410 | 3 → 2 |
+  | BP24160G | 2 → 224 | 2 → 224 | 3 → 2 |
+  | BP24180G | 2 → 221 | 2 → 221 | 3 → 2 |
+  | SBKIT16450G | 0 → 190 | 0 → 190 | 7 → 3 |
+  | BP24140G | 2 → 173 | 2 → 173 | 3 → 2 |
+  | BP24200G | 2 → 154 | 2 → 154 | 3 → 2 |
+  | BP24100G | 2 → 131 | 2 → 131 | 3 → 2 |
+  | DBK16550G8 | 195 (unchanged) | 207 → 710 | 7 → 3 |
+  | SBKIT16550G | 0 (unchanged) | 355 → 515 | 5 → 3 |
+  | 19 dressing sets (DSG…) whose packs are now buildable | unchanged | e.g. DSG500P 0 → 58, DSG400120P 0 → 85 | unchanged |
+  | 11 more kits (four BP27…S16, BP1250S16, BP24110S16, CSPK2110403, CSPK2111803, SBKIT12600G, SBKIT16510G, SBKIT16650G) | unchanged | unchanged | one to three fewer |
+
+  Buildable now rises on 10 kits, with sub-builds on 31. Build each (Products & BOM) falls on 21 kits, e.g. DSSS150P $29.36 → $18.47. Build each is no longer marked partial on NWK12G and SBKIT16450G; sub-assemblies fall on SBKIT16550G and SBKIT16650G (2 → 1). Products & BOM's Recipe source drops "+ lines seen in builds" on the 23 kits (`has_derived_rows` false): those lines are on the item page, faded. Kit availability on Products & BOM, in the panel's own words: "could have more built from free stock" 277 → 279, "read zero, but only because a part they need must be built first" 89 → 106 (`kitsWithBuildableDeep`, 366 → 385, is in the answer but on no screen). Parts: Used in falls on the 18 parts some builds used beside MYOB's recipe, often a substitute (e.g. 1THR16G 10 → 8 products; most still go into others, WR16343G 88 → 87), and with it the risk score on 15 (by 2–16 points: WR24503G 45 → 29, N27S16 10 → 0, ST1250S16 48 → 46); the potential pack pull from those kits goes, which clears the Demand understated tag (`understated_demand`) on 6 parts (e.g. 1THR16G 548 → 0 over 6 months). Overview: Relationships 1,400 → 1,366 (lines seen in builds 115 → 81), and Components blocking assemblies: 2THR16G blocks 11, not 12. The Order list shows the lower risk score on 3 lines; no quantity, supplier, price or total moves. items.csv: Risk score on 15 rows and Flags on 6. On hand, committed, on order, demand, cover, minimums and suggested quantities do not move.
+- **Also on screen.** A part that only some builds used beside an MYOB recipe now says where it was seen, in place of "Not used in any tracked finished product." (N27S16: "Not in any counted recipe. Builds of BP27120S16 … also used this item, but MYOB's recipes for those kits don't list it, so it isn't counted there"); item pages add `seenNotCountedIn` (additive; empty on a 1.22 view), leaving out any kit that still reaches the part through a sub-assembly (there it counts: 1THR16G counts in SBKIT16510G through SB16510G). The AutoBuild search no longer lists those kits for such a part, since the line doesn't count; a part in no counted recipe reads "it isn't in any recipe the dashboard counts" and points to its page. The glossary's Recipe source and Data & Sync's recipe line and definitions say that lines seen in builds count only for kits MYOB has no recipe for. The Products & BOM recipe import previews such a line on an MYOB recipe as adding a line MYOB's recipe doesn't list (`action` "new", where it was "override_derived"; saving one makes it an Allied line, which counts).
+- **Stage 25 deploy:** see below.
+
 ## The live service
 
 The live service is **not** what `render.yaml` describes. `render.yaml` names `allied-myob-bridge` on the free plan with a partial env list; it is not applied to anything. The live service is:
@@ -924,6 +954,23 @@ On the evening (pre-flight and window as for any deploy):
 
 Rollback: R1 (redeploy 1.21, 76b6ca3). 1.22 adds no column, view or setting, so there is nothing to undo; a 1.22 tab left open sees 1.21's item pages without `recipe` and draws the old panels.
 
+## Stage 25 deploy: AutoBuild counts MYOB's recipe
+
+A number-moving release (plan B4, Anthony 7 Dec 2026). Ship it on its own evening after 1.22 has soaked a business day. No snapshot is needed: it writes no platform table; the only database change is the `effective_bom` view's rows, which a 1.22 boot restores.
+
+Before the evening:
+- [ ] Set the 1.23.0 RELEASES entry's `date` to the ship date.
+- [ ] Update the 1.23.0 RELEASES entry's `numbersShort`, `numbers` and `check` to the re-derived figures (the release note is that text), then `DATABASE_URL= npm run build`.
+- [ ] Refresh the local copy; capture 1.22 (`allied-check-1.22-preview`, detached at the 1.22 commit) and this tree back to back; `diff --allow scripts/expected/1.23.0.json`: 0 not allowed in the standard files. Re-derive the before/after table above from the two captures (the kits that move depend on stock on the day) with `stage-check expect`, and send it to Allied with the release note before the deploy (the rule for a number-moving release).
+- [ ] Rollback rehearsal on the same copy: 1.22 restarted after this tree has booted gives 0 differences against the first 1.22 capture (7 Dec: 0).
+
+On the evening (pre-flight and window as for any deploy):
+1. [ ] Capture before, push, wait for `release.version` = `1.23.0`, capture after, `diff --allow scripts/expected/1.23.0.json`: 0 not allowed; the moved records match the table sent to Allied.
+2. [ ] BP24100G's item page lists WR24503G faded as not counted, and buildable equals MYOB's own recipe's.
+3. [ ] Send the release note.
+
+Rollback: R1, redeploy 1.22 (the 1.22 commit). Its boot runs `CREATE OR REPLACE VIEW effective_bom` with the 1.22 rows, so every figure returns to 1.22's (rehearsed 7 Dec: 0 differences).
+
 ## Snapshots and data changes
 
 - **Snapshots** are mandatory before Stages 5, 6, 8 and 22 (Render shell only):
@@ -947,6 +994,7 @@ Rollback: R1 (redeploy 1.21, 76b6ca3). 1.22 adds no column, view or setting, so 
   - No new views or functions; share SQL as TypeScript fragments.
   - `item_position_at` may change its body only, never its arguments or `RETURNS TABLE`.
   - Never change the columns of `item_position`, `item_position_at`, `stock_movements` or `effective_bom`.
+  - `effective_bom` may change which rows it returns (its body), never its columns, and only in a number-moving release with a golden diff that lists every moved figure (1.23: derived rows left out where MYOB has a recipe). Its readers then move together, and the previous release's boot restores the old rows.
   - Nothing may depend on `supplier_lead_time` or `kit_*`.
   - Never rewrite closed `platform_daily_position` rows.
 - **API and open tabs:**

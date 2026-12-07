@@ -340,7 +340,7 @@ test("search messages: a kind with no kits is never suggested; an item in no cou
   assert.equal(A.untickedKindsText(["myob", "builds"], { myob: 499, builds: 14, allied: 0 }), "");
   const draw = fnBody("drawAutobuildTable");
   assert.match(draw, /untickedKindsText\(data\.include, data\.counts\)/);
-  assert.match(draw, /comp\.inAnyRecipe === false\s*\?\s*"it isn't in any recipe the dashboard counts, so no AutoBuild uses it\."/);
+  assert.match(draw, /comp\.inAnyRecipe === false\s*\?\s*"it isn't in any recipe the dashboard counts, so no AutoBuild uses it\./);
   assert.match(draw, /comp\.known === false \? "" : ` <a href="#\/item\//, "no link to a page that can't open");
   assert.match(draw, /The \$\{uses \? "other " : ""\}item below matches/, "never 'the other 1 item'");
 });
@@ -348,4 +348,32 @@ test("search messages: a kind with no kits is never suggested; an item in no cou
 test("the recipe import preview names what a saved line replaces: MYOB's quantity, or the one seen in builds", () => {
   const imp = fnBody("runBomImport");
   assert.match(imp, /override_myob: "Replaces MYOB's quantity"/);
+});
+
+test("1.23: a line shown but not counted says so, faded, with the quantity builds used", () => {
+  const line = { kind: "seen_in_builds", counts: false, seenQtyPer: 8, buildCount: 12, confidence: 1 };
+  const src = A.lineSource(line, "myob");
+  assert.equal(src.label, "Not counted · seen in 12 builds");
+  assert.match(src.title, /8 per item/);
+  assert.match(src.title, /counts only MYOB's recipe/);
+  // A 1.22 server's line (counted) keeps its 1.22 words.
+  assert.equal(A.lineSource({ kind: "seen_in_builds", counts: true, buildCount: 12 }, "myob").label, "Not in MYOB's recipe · seen in 12 builds");
+  const recipe = fnBody("recipePanelHtml");
+  assert.match(recipe, /r\.seenNotCounted/);
+  assert.match(recipe, /For an item MYOB has a recipe for, the dashboard counts only MYOB's recipe/);
+  assert.doesNotMatch(recipe, /Since 1\.23/, "a lasting rule isn't tied to a version number");
+  assert.match(recipe, /l\.seenQtyPer != null\n\s*\? `<span class="muted" title="Seen in builds; not counted">/);
+  assert.match(fnBody("drawAutobuildTable"), /r\.seenLines \?/);
+  assert.match(recipe, /\[\.\.\.r\.lines, \.\.\.\(Array\.isArray\(r\.notCountedLines\) \? r\.notCountedLines : \[\]\)\]/, "kept apart, drawn after the recipe's own lines");
+});
+
+test("1.23: a part only builds used beside MYOB's recipe says where it was seen, instead of 'not used anywhere'", () => {
+  const seen = fnBody("seenNotCountedHtml");
+  assert.match(seen, /Array\.isArray\(d\.seenNotCountedIn\)/, "a 1.22 server sends no list: nothing is drawn");
+  assert.match(seen, /isn't counted there/);
+  const used = fnBody("usedInPanelHtml");
+  assert.match(used, /Not in any counted recipe\./);
+  assert.match(used, /Not used in any tracked finished product\./);
+  assert.match(used, /\$\{direct\}\$\{seen\}<\/section>/);
+  assert.match(used, /up to six levels\.<\/p>\n\s*<\/div>\n\s*\$\{seen\}\n\s*<\/section>/, "at the foot of the panel, in both views");
 });

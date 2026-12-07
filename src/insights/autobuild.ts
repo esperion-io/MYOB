@@ -5,10 +5,13 @@
  * WHAT AN AUTOBUILD IS HERE. An item with a recipe in MYOB (its Bill of
  * Materials, the Auto-Build list), stored by the sync as myob_item_bom. The
  * dashboard's own recipe for an item (effective_bom) takes each component line
- * from an Allied-entered row first, then MYOB's recipe, then lines seen in
- * recorded builds, so an item with an MYOB recipe can also carry lines MYOB
- * doesn't list (plan B4). This module labels where every line comes from; it
- * never changes which lines count.
+ * from an Allied-entered row first, then MYOB's recipe; lines seen in recorded
+ * builds count only for an item with no MYOB recipe (from 1.23, plan B4,
+ * Anthony 7 Dec 2026). So on an item with an MYOB recipe the only lines it
+ * carries that MYOB doesn't list are Allied-entered ones, and the lines seen in
+ * builds that MYOB doesn't list are read from platform_bom only to show them,
+ * as not counted. This module labels where every line comes from; which lines
+ * count is the view's to decide.
  *
  * WHAT IT REUSES, so no figure is worked out twice (plan B1, B5):
  *   - buildable now and with sub-builds: productRows (queries.ts), the same rows
@@ -140,6 +143,14 @@ export interface EffectiveLine {
   /** An Allied-entered row hides a line seen in builds: its quantity and builds. */
   shadowedDerivedQty: number | null;
   shadowedBuildCount: number | null;
+  /**
+   * The line as seen in builds MYOB recorded (platform_bom, source derived), whether or not it counts.
+   * From 1.23 a line seen in builds that MYOB's recipe doesn't list doesn't count on an item MYOB has a
+   * recipe for: it comes with qtyPer null and these filled, so the page can still show it.
+   */
+  seenQtyPer?: number | null;
+  seenBuildCount?: number | null;
+  seenConfidence?: number | null;
   known: boolean;
   number: string | null;
   name: string | null;
@@ -176,6 +187,8 @@ export interface RecipeLine {
   myobQtyPer: number | null;
   /** What the dashboard uses per one of the item. Null when its recipe has no line for the component. */
   qtyPer: number | null;
+  /** Per one of the item as seen in builds, for a line shown but not counted (1.23). */
+  seenQtyPer: number | null;
   /**
    * The line counts in the dashboard's buildable figures: it is in the
    * dashboard's recipe with a quantity above 0, and its component is in
@@ -221,6 +234,14 @@ export interface ItemRecipe {
   extraLines: number;
   /** MYOB lines whose quantity an Allied-entered row replaces. */
   alliedOverrides: number;
+  /** Lines seen in builds that MYOB's recipe doesn't list, shown but not counted (1.23; MYOB recipes only). */
+  seenNotCounted: number;
+  /**
+   * Those lines themselves (1.23). Kept apart from `lines`, which holds exactly
+   * what it held in 1.22 (MYOB's lines and the lines the dashboard's recipe
+   * has), so a tab still running 1.22 never draws one as if it counted.
+   */
+  notCountedLines: RecipeLine[];
   /** Components MYOB lists more than once; the dashboard counts the first line only. */
   repeated: number;
   /** When MYOB's location figures were last read: the items sync. */
@@ -292,6 +313,8 @@ export function buildItemRecipe(input: {
       ? source === "user" ? "allied_replaces" : "myob"
       : source === "user" ? "allied_added" : "seen_in_builds";
     const qtyPer = e?.qtyPer ?? null;
+    // Shown but not counted (1.23): seen in builds, not in MYOB's recipe, on an item MYOB has a recipe for.
+    const seenOnly = !inMyob && qtyPer == null && e?.seenQtyPer != null;
     const freeStock = e?.freeStock ?? null;
     const known = e?.known ?? false;
     const location = known ? locationOf(uid) : null;
@@ -311,10 +334,11 @@ export function buildItemRecipe(input: {
       myobQtys: qtys,
       myobQtyPer: s?.qtyPer ?? null,
       qtyPer,
+      seenQtyPer: seenOnly ? (e?.seenQtyPer ?? null) : null,
       counts: known && qtyPer != null && qtyPer > 0,
-      source,
-      buildCount: e?.buildCount ?? 0,
-      confidence: e?.confidence ?? null,
+      source: seenOnly ? "derived" : source,
+      buildCount: seenOnly ? (e?.seenBuildCount ?? 0) : (e?.buildCount ?? 0),
+      confidence: seenOnly ? (e?.seenConfidence ?? null) : (e?.confidence ?? null),
       shadowedDerivedQty: e?.shadowedDerivedQty ?? null,
       shadowedBuildCount: e?.shadowedBuildCount ?? null,
       freeStock,
@@ -329,21 +353,31 @@ export function buildItemRecipe(input: {
   };
 
   const lines = myobOrder.map(lineFor);
+  // Lines MYOB's recipe doesn't list: those the dashboard counts, then (1.23) those seen in builds but not counted.
+  const extraQty = (e: EffectiveLine) => e.qtyPer ?? e.seenQtyPer ?? 0;
+  const byQty = (a: EffectiveLine, b: EffectiveLine) => extraQty(b) - extraQty(a) || (a.number ?? "").localeCompare(b.number ?? "");
   const extras = effective
     .filter((e) => !storedBy.has(e.componentUid) && e.qtyPer != null)
-    .sort((a, b) => (b.qtyPer ?? 0) - (a.qtyPer ?? 0) || (a.number ?? "").localeCompare(b.number ?? ""))
+    .sort(byQty)
     .map((e) => lineFor(e.componentUid));
   lines.push(...extras);
+  const notCountedLines = effective
+    .filter((e) => !storedBy.has(e.componentUid) && e.qtyPer == null && e.seenQtyPer != null)
+    .sort(byQty)
+    .map((e) => lineFor(e.componentUid));
 
   const kind: RecipeKind = hasMyob ? "myob" : effective.some((e) => e.source === "user" && e.qtyPer != null) ? "allied" : "builds";
   return {
     kind,
     makes,
     lines,
-    // Any line naming a component missing from MYOB's item list, as the AutoBuild list counts it (readRecipeParents).
+    // Any line of the recipe (MYOB's, or one the dashboard counts) naming a component missing from MYOB's
+    // item list, as the AutoBuild list counts it (readRecipeParents); a line shown but not counted is not one.
     incomplete: lines.some((l) => l.flags.includes("missing")),
     extraLines: hasMyob ? extras.length : 0,
     alliedOverrides: lines.filter((l) => l.kind === "allied_replaces").length,
+    seenNotCounted: notCountedLines.length,
+    notCountedLines,
     repeated: lines.filter((l) => l.myobQtys.length > 1).length,
     locationsAsOf: input.locationsAsOf ?? null,
     locationsRead: input.locationsRead ?? true,
@@ -409,6 +443,8 @@ export interface RecipeParent {
   extraLines: number;
   /** MYOB lines whose quantity an Allied-entered row replaces. */
   overriddenLines: number;
+  /** Lines seen in builds that MYOB's recipe doesn't list, shown but not counted (1.23; MYOB recipes only). */
+  seenLines?: number;
   /** Recipe lines (MYOB's or the dashboard's) whose component is missing from MYOB's item list. */
   missing: number;
   inactive: number;
@@ -457,6 +493,8 @@ export interface AutobuildRow {
   components: number;
   extraLines: number;
   alliedOverrides: number;
+  /** Lines seen in builds that MYOB's recipe doesn't list: shown on the item page, not counted (1.23). */
+  seenLines: number;
   subAssemblies: number;
   freeStock: number | null;
   /** Null for an incomplete recipe ("—"), never a number worked out without a line. */
@@ -568,6 +606,7 @@ export function assembleAutobuildList(input: {
       components: p.lines,
       extraLines: kind === "myob" ? p.extraLines : 0,
       alliedOverrides: p.overriddenLines,
+      seenLines: kind === "myob" ? (p.seenLines ?? 0) : 0,
       subAssemblies: f?.subAssemblies ?? 0,
       freeStock: p.freeStock,
       buildable: incomplete || !f ? null : f.buildable,
@@ -629,6 +668,15 @@ export async function readRecipeParents(asAt: string): Promise<RecipeParent[]> {
        LEFT JOIN myob_item_bom m ON m.parent_uid = e.parent_uid AND m.component_uid = e.component_uid
        GROUP BY e.parent_uid
      ),
+     -- 1.23: lines seen in builds that the dashboard's recipe doesn't count (the view decides, so the
+     -- list and the item page always agree): shown on the item page, not counted.
+     seen AS (
+       SELECT d.parent_uid, COUNT(*)::int AS seen_lines
+       FROM platform_bom d
+       WHERE d.source = 'derived'
+         AND NOT EXISTS (SELECT 1 FROM effective_bom e WHERE e.parent_uid = d.parent_uid AND e.component_uid = d.component_uid)
+       GROUP BY d.parent_uid
+     ),
      comp AS (
        SELECT parent_uid, component_uid FROM myob_item_bom
        UNION
@@ -647,6 +695,7 @@ export async function readRecipeParents(asAt: string): Promise<RecipeParent[]> {
             m.makes, COALESCE(m.lines, 0) AS myob_lines,
             COALESCE(e.lines, 0) AS lines, COALESCE(e.user_lines, 0) AS user_lines,
             COALESCE(e.extra_lines, 0) AS extra_lines, COALESCE(e.overridden_lines, 0) AS overridden_lines,
+            COALESCE(sn.seen_lines, 0) AS seen_lines,
             COALESCE(f.missing, 0) AS missing, COALESCE(f.inactive, 0) AS inactive,
             COALESCE(f.not_stocked, 0) AS not_stocked,
             pos.free_stock::float8 AS free_stock
@@ -655,6 +704,7 @@ export async function readRecipeParents(asAt: string): Promise<RecipeParent[]> {
      LEFT JOIN myob m ON m.parent_uid = p.parent_uid
      LEFT JOIN eff e ON e.parent_uid = p.parent_uid
      LEFT JOIN flags f ON f.parent_uid = p.parent_uid
+     LEFT JOIN seen sn ON sn.parent_uid = p.parent_uid
      LEFT JOIN item_position_at('${asAt}'::date) pos ON pos.item_uid = p.parent_uid`,
   );
   return r.rows.map((row) => ({
@@ -669,6 +719,7 @@ export async function readRecipeParents(asAt: string): Promise<RecipeParent[]> {
     userLines: Number(row.user_lines),
     extraLines: Number(row.extra_lines),
     overriddenLines: Number(row.overridden_lines),
+    seenLines: Number(row.seen_lines),
     missing: Number(row.missing),
     inactive: Number(row.inactive),
     notStocked: Number(row.not_stocked),
@@ -713,8 +764,13 @@ export async function itemRecipeBlock(uid: string, asAt: string, structureUids: 
          SELECT component_uid FROM effective_bom WHERE parent_uid = $1
          UNION
          SELECT component_uid FROM myob_item_bom WHERE parent_uid = $1
+         UNION
+         -- 1.23: lines seen in builds that no longer count still show, marked.
+         SELECT component_uid FROM platform_bom WHERE parent_uid = $1 AND source = 'derived'
        )
        SELECT comp.component_uid AS uid,
+              s.qty_per::float8 AS seen_qty_per, s.build_count AS seen_build_count,
+              s.confidence::float8 AS seen_confidence,
               e.qty_per::float8 AS qty_per, e.source, COALESCE(e.build_count, 0) AS build_count,
               e.confidence::float8 AS confidence,
               d.qty_per::float8 AS shadowed_derived_qty, d.build_count AS shadowed_build_count,
@@ -726,7 +782,9 @@ export async function itemRecipeBlock(uid: string, asAt: string, structureUids: 
        LEFT JOIN myob_items i ON i.uid = comp.component_uid
        LEFT JOIN item_position_at('${asAt}'::date) pos ON pos.item_uid = comp.component_uid
        LEFT JOIN platform_bom d ON d.parent_uid = $1 AND d.component_uid = comp.component_uid
-         AND d.source = 'derived' AND e.source = 'user'`,
+         AND d.source = 'derived' AND e.source = 'user'
+       LEFT JOIN platform_bom s ON s.parent_uid = $1 AND s.component_uid = comp.component_uid
+         AND s.source = 'derived'`,
       [uid],
     ),
     pool.query(
@@ -756,6 +814,9 @@ export async function itemRecipeBlock(uid: string, asAt: string, structureUids: 
       confidence: num(r.confidence),
       shadowedDerivedQty: num(r.shadowed_derived_qty),
       shadowedBuildCount: num(r.shadowed_build_count),
+      seenQtyPer: num(r.seen_qty_per),
+      seenBuildCount: num(r.seen_build_count),
+      seenConfidence: num(r.seen_confidence),
       known: Boolean(r.known),
       number: (r.number as string | null) ?? null,
       name: (r.name as string | null) ?? null,
@@ -802,6 +863,44 @@ export interface UsedInEntry {
   via: { uid: string; number: string | null }[];
   /** The product has an MYOB recipe (it is an AutoBuild). */
   autobuild: boolean;
+}
+
+/** An AutoBuild whose builds used an item that MYOB's recipe for it doesn't list (1.23: shown on its page, not counted). */
+export interface SeenNotCountedIn {
+  uid: string;
+  number: string | null;
+  name: string | null;
+  buildCount: number;
+}
+
+/**
+ * 1.23: the items with an MYOB recipe whose builds used this item though their
+ * recipe doesn't list it. Those lines no longer count (effective_bom leaves them
+ * out), so Used in and the search don't reach them; the item page names them,
+ * so a part that only builds used doesn't read "not used anywhere". A kit that
+ * still reaches the item through a sub-assembly is left out: there it counts
+ * (it is in usedInAll). On a 1.22 view every derived row is still counted, so
+ * this is empty there.
+ */
+export async function itemSeenNotCountedIn(uid: string): Promise<SeenNotCountedIn[]> {
+  const r = await getPool().query(
+    `SELECT d.parent_uid AS uid, i.number, i.name, COALESCE(d.build_count, 0)::int AS build_count
+     FROM platform_bom d
+     JOIN myob_items i ON i.uid = d.parent_uid
+     WHERE d.component_uid = $1 AND d.source = 'derived'
+       AND EXISTS (SELECT 1 FROM myob_item_bom m WHERE m.parent_uid = d.parent_uid)
+       AND NOT EXISTS (SELECT 1 FROM effective_bom e WHERE e.parent_uid = d.parent_uid AND e.component_uid = d.component_uid)
+     ORDER BY i.number`,
+    [uid],
+  );
+  // Kits that use the item through a counted line anywhere below them still count it.
+  const reached = new Set(ancestorsOf(uid, await readParentsOf()).map((a) => a.uid));
+  return r.rows.filter((row) => !reached.has(String(row.uid))).map((row) => ({
+    uid: String(row.uid),
+    number: (row.number as string | null) ?? null,
+    name: (row.name as string | null) ?? null,
+    buildCount: Number(row.build_count ?? 0),
+  }));
 }
 
 /** Every product an item ends up in, up to BOM_MAX_DEPTH levels, nearest first. */

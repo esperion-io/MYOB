@@ -381,6 +381,17 @@ const DDL: string[] = [
    *             build is one noisy observation, which is exactly where the 3
    *             disagreements above came from.
    *
+   * From 1.23 (Anthony, 7 Dec 2026, plan B4): for an item MYOB has a recipe
+   * for, a line seen in builds that MYOB's recipe doesn't list no longer
+   * counts. On the 5 Dec copy 23 MYOB recipes carried 35 such lines, mostly
+   * a substitute used in some builds (another washer, another rod length),
+   * and because buildable is set by the scarcest line they held kits down:
+   * BP24100G read 2 buildable against 131 from MYOB's own recipe. Allied-
+   * entered lines still count, and an item with no MYOB recipe keeps every
+   * line seen in builds. The lines stay in platform_bom, and the item page
+   * shows them, marked as not counted. Rows only: the columns are unchanged,
+   * so a 1.22 boot puts the old definition back.
+   *
    * Losing rows stay in their own tables so the UI can show what was overridden
    * rather than hiding the disagreement.
    */
@@ -391,7 +402,9 @@ const DDL: string[] = [
    FROM (
      SELECT parent_uid, component_uid, source, qty_per, build_count,
             last_observed, confidence, updated_at
-     FROM platform_bom
+     FROM platform_bom pb
+     WHERE pb.source <> 'derived'
+        OR NOT EXISTS (SELECT 1 FROM myob_item_bom m WHERE m.parent_uid = pb.parent_uid)
      UNION ALL
      SELECT parent_uid, component_uid, 'myob'::text, qty_per, 0::int,
             synced_at, 1.0::double precision, synced_at

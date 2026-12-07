@@ -139,6 +139,14 @@ export function lineSource(line, kind, fmt = recipeQty) {
       const builds = Number(line.buildCount ?? 0);
       const seen = `seen in ${plural(builds, "build", "builds")}`;
       const sure = line.confidence != null ? ` Confidence ${Math.round(Number(line.confidence) * 100)}%: it grows with each build that agrees.` : "";
+      // 1.23: on an item MYOB has a recipe for, a line MYOB's recipe doesn't list is shown but not counted.
+      if (kind === "myob" && line.counts === false && line.seenQtyPer != null) {
+        return {
+          label: `Not counted · ${seen}`,
+          tone: "idle",
+          title: `MYOB's recipe doesn't list this component. Builds MYOB recorded used it, ${fmt(line.seenQtyPer)} per item, but the dashboard counts only MYOB's recipe (and lines Allied enter) for an item MYOB has a recipe for, so it is left out of the buildable figures.${sure}`,
+        };
+      }
       return kind === "myob"
         ? { label: `Not in MYOB's recipe · ${seen}`, tone: "warn", title: `MYOB's recipe doesn't list this component, but builds MYOB recorded used it, and the dashboard counts it.${sure}` }
         : { label: seen[0].toUpperCase() + seen.slice(1), tone: "idle", title: `Known only from builds MYOB recorded.${sure}` };

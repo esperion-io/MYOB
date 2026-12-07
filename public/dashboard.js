@@ -108,9 +108,28 @@ import {
  * its entry, marked `withdrawn: "<the version that withdrew it>"`, so the list
  * still explains what was live on a given day.
  */
-const UI_VERSION = "1.22.0";
+const UI_VERSION = "1.23.0";
 
 const RELEASES = [
+  {
+    version: "1.23.0",
+    // Set to the ship date when it ships (after 1.22, on its own evening: it moves figures).
+    date: "2027-01-29",
+    stage: "Stage 25: AutoBuild counts MYOB's recipe",
+    title: "AutoBuild: buildable follows MYOB's own recipe",
+    summary: "For items MYOB has a recipe for, buildable now counts only MYOB's recipe lines and lines Allied enter. A part that only some builds used is still shown, marked not counted, so it no longer holds a kit's buildable down.",
+    numbersChanged: true,
+    numbersShort: "Buildable rises on 10 kits that some builds made with a substitute part (BP24100G 2 → 131); 15 of the 18 parts builds swapped in lose 2–16 risk points.",
+    changes: [
+      "For an item on MYOB's Auto-Build list, the dashboard now counts MYOB's own recipe, plus any line Allied enter, and no longer adds the parts that only some builds used. Those parts were usually a substitute (another washer, another rod length), and because buildable is set by the scarcest part, one with little stock held the whole kit down.",
+      "Those lines still show on the item page, faded, labelled \"Not counted · seen in 12 builds\", with a line saying why. On the AutoBuild page the Components column says how many there are (\"+1 not counted\").",
+      "Kits MYOB has no recipe for (those known only from builds) count every line seen in builds, as before.",
+      "A part that only some builds used beside MYOB's recipe says on its own page which kits' builds used it, and that it isn't counted there. The AutoBuild search no longer lists those kits for it, since the line doesn't count.",
+      "Products & BOM: Recipe source no longer adds \"+ lines seen in builds\" on those kits, and the recipe import says a line seen in builds on an MYOB recipe would be added to it (it isn't counted now).",
+    ],
+    numbers: "Kits: buildable now rises on 10 kits that some builds made with a substitute part, for example BP24100G 2 → 131, BP24120G 2 → 309, NWK12G 0 → 325, DSSS100P 28 → 566 and SBKIT16450G 0 → 190; with sub-builds it rises on 31, including dressing sets whose packs are now buildable (DSG500P 0 → 58). Products & BOM's Build each falls on 21 kits, as the substitute part is no longer costed in (DSSS150P $29.36 → $18.47). Build each is no longer marked partial on NWK12G and SBKIT16450G, and SBKIT16550G and SBKIT16650G have fewer sub-assemblies. On Products & BOM's kit availability, \"could have more built from free stock\" goes 277 → 279 and \"read zero, but only because a part they need must be built first\" 89 → 106. Parts: the 18 parts some builds used beside MYOB's recipe (often a substitute) are now counted in fewer products (most still go into others, e.g. WR16343G 88 → 87), so their Used in count and the potential pack pull from those kits fall; the risk score falls on 15 of them by 2 to 16 points (WR24503G 45 → 29), and the Demand understated tag clears on 6 (1THR16G's pull from packs 548 → 0 over 6 months). A part that only builds used beside MYOB's recipe says on its page which kits' builds used it. The Inventory export's Risk score and Flags columns show the same, and the Order list shows the lower risk score on 3 lines (no quantity, supplier or total moves). Overview: Relationships falls by the 34 lines no longer counted (1,400 → 1,366), and under Components blocking assemblies 2THR16G blocks 11, not 12. On hand, committed, demand, cover, minimums and every suggested quantity are unchanged.",
+    check: "Open BP24100G: its components are MYOB's two lines, with WR24503G faded below them as not counted, and buildable reads about 131 rather than 2. The AutoBuild page and Products & BOM show the same figure.",
+  },
   {
     version: "1.22.0",
     // The ship date: pushed on the morning of Wed 9 Dec 2026 NZ, at Anthony's request (planned for an evening window).
@@ -744,7 +763,7 @@ const TERMS = {
   bom_source: {
     label: "Recipe source",
     short: "Where each line of a product's recipe comes from: MYOB's recipe, Allied, or the builds MYOB recorded.",
-    long: "MYOB's own recipe (its Bill of Materials: the items on MYOB's Auto-Build list) comes first. A line Allied enter on Products & BOM replaces MYOB's quantity for that part, or adds a part. Lines seen in the builds MYOB recorded are labelled \"Seen in N builds\": they are the whole recipe for a kit MYOB has no recipe for, and they add any part some builds used beside MYOB's recipe. Where an Allied line replaces one seen in builds, the quantity the builds showed stays visible, so disagreements are not hidden.",
+    long: "MYOB's own recipe (its Bill of Materials: the items on MYOB's Auto-Build list) comes first. A line Allied enter on Products & BOM replaces MYOB's quantity for that part, or adds a part. Lines seen in the builds MYOB recorded are labelled \"Seen in N builds\": they are the whole recipe for a kit MYOB has no recipe for. For an item MYOB has a recipe for, a part some builds used that MYOB's recipe doesn't list is shown faded, \"Not counted · seen in N builds\", and is left out of buildable, Build each, Used in and the potential pack pull (the part's own demand still includes the builds that used it). Where an Allied line replaces one seen in builds, the quantity the builds showed stays visible, so disagreements are not hidden.",
   },
   buildable: {
     label: "Buildable now",
@@ -4708,7 +4727,7 @@ function drawAutobuildTable() {
         comp.known === false ? " (not in MYOB's item list)" : ""
       }: ${
         comp.inAnyRecipe === false
-          ? "it isn't in any recipe the dashboard counts, so no AutoBuild uses it."
+          ? "it isn't in any recipe the dashboard counts, so no AutoBuild uses it. If builds used it beside MYOB's recipe, its page says which."
           : uses === 0
           ? `no AutoBuild listed uses it (sub-assemblies followed up to ${qty(data.maxDepth)} levels).${unticked ? ` ${esc(unticked)}` : ""}`
           : `used in ${qty(uses)} of the items listed${
@@ -4770,6 +4789,8 @@ function drawAutobuildTable() {
                   <td class="num">${r.makes == null ? '<span class="muted">—</span>' : esc(recipeQty(r.makes))}</td>
                   <td class="num">${qty(r.components)}${
                     r.extraLines ? `<br /><span class="muted" title="Lines the dashboard counts that MYOB's recipe doesn't list">${qty(r.extraLines)} not in MYOB's</span>` : ""
+                  }${
+                    r.seenLines ? `<br /><span class="muted" title="Lines seen in builds that MYOB's recipe doesn't list: shown on the item page, not counted">+${qty(r.seenLines)} not counted</span>` : ""
                   }</td>
                   <td class="num">${r.subAssemblies ? qty(r.subAssemblies) : '<span class="muted">0</span>'}</td>
                   <td class="num${r.freeStock != null && r.freeStock < 0 ? " neg" : ""}">${qty(r.freeStock)}</td>
@@ -5076,8 +5097,10 @@ function componentLocationHtml(location, why = {}) {
  * The recipe, line by line (plan B2, B4): MYOB's form at the top ("Makes 11 ·
  * uses 1 × 3THR20G"), then every line with MYOB's quantity for one batch, what
  * the dashboard uses per item, free stock, where the component is kept and
- * where the line comes from. Lines MYOB's recipe doesn't list are labelled;
- * none is hidden, and none is left out of the figures (B4 only labels).
+ * where the line comes from. Lines MYOB's recipe doesn't list are labelled and
+ * none is hidden. From 1.23, on an item MYOB has a recipe for, lines seen in
+ * builds that MYOB doesn't list (r.notCountedLines) are shown faded and not
+ * counted; Allied-entered lines still count.
  */
 function recipePanelHtml(d, i) {
   const r = d.recipe;
@@ -5091,6 +5114,14 @@ function recipePanelHtml(d, i) {
   if (r.incomplete)
     notes.push(`<div class="notice warn">MYOB's recipe names a component that isn't in MYOB's item list (marked below).
       The buildable figures can't count that line, so don't rely on them until the recipe is fixed in MYOB.</div>`);
+  if (myob && r.seenNotCounted) {
+    // 1.23: the one line that explains the change (a number-moving release adds no more).
+    notes.push(`<p class="hint recipe-blend">${
+      r.seenNotCounted === 1 ? "1 line seen in builds that MYOB's recipe doesn't list is" : `${qty(r.seenNotCounted)} lines seen in builds that MYOB's recipe doesn't list are`
+    } shown faded below. For an item MYOB has a recipe for, the dashboard counts only MYOB's recipe (and lines Allied enter), so ${
+      r.seenNotCounted === 1 ? "it doesn't" : "they don't"
+    } hold the buildable figures down.</p>`);
+  }
   if (myob && (r.extraLines || r.alliedOverrides)) {
     const parts = [];
     if (r.extraLines) parts.push(`${r.extraLines} line${r.extraLines === 1 ? "" : "s"} MYOB's recipe doesn't list`);
@@ -5100,7 +5131,9 @@ function recipePanelHtml(d, i) {
       ${one ? "It is labelled below, and it counts" : "They are labelled below, and they count"} in the dashboard's buildable figures like MYOB's lines do.</p>`);
   }
   const cols = myob ? 7 : 6;
-  const rows = r.lines
+  // 1.23: the lines shown but not counted come after the recipe's own, faded.
+  const allLines = [...r.lines, ...(Array.isArray(r.notCountedLines) ? r.notCountedLines : [])];
+  const rows = allLines
     .map((l) => {
       const src = lineSource(l, r.kind);
       const flags = componentFlagWords(l.flags)
@@ -5117,10 +5150,12 @@ function recipePanelHtml(d, i) {
           ${myob ? `<td class="num">${l.inMyob ? `${esc(recipeQty(l.myobQty))}${l.myobQtys.length > 1 ? ` <span class="badge warn" title="${esc(repeatText(l))}">listed ${l.myobQtys.length}×</span>` : ""}` : '<span class="muted">—</span>'}</td>` : ""}
           <td class="num">${
             l.qtyPer == null
-              ? '<span class="muted" title="Not in the dashboard\'s recipe, so not counted">—</span>'
+              ? l.seenQtyPer != null
+                ? `<span class="muted" title="Seen in builds; not counted">${esc(recipeQty(l.seenQtyPer))}</span>`
+                : '<span class="muted" title="Not in the dashboard\'s recipe, so not counted">—</span>'
               : l.counts
                 ? esc(recipeQty(l.qtyPer))
-                : `<span class="muted" title="Not counted in the buildable figures">${esc(recipeQty(l.qtyPer))}</span>`
+                : `<span class="muted" title="${l.flags.includes("missing") ? "Not counted: the component isn't in MYOB's item list" : "Not counted: the quantity is 0"}">${esc(recipeQty(l.qtyPer))}</span>`
           }</td>
           <td class="num${l.freeStock != null && l.freeStock < 0 ? " neg" : ""}">${qty(l.freeStock)}</td>
           <td class="num">${l.builds == null ? '<span class="muted">—</span>' : qty(l.builds)}</td>
@@ -5133,7 +5168,7 @@ function recipePanelHtml(d, i) {
         }`;
     })
     .join("");
-  const uncounted = r.lines.filter((l) => !l.counts).length;
+  const uncounted = allLines.filter((l) => !l.counts).length;
   return `${head}
     ${notes.join("")}
     ${
@@ -5156,7 +5191,7 @@ function recipePanelHtml(d, i) {
     </table></div>
     <p class="hint">${
       uncounted
-        ? `Every line above that isn't faded counts in the dashboard's buildable figures, and in the potential pack pull a component's page shows; a faded line doesn't (${uncounted === 1 ? "its component isn't" : "their components aren't"} in MYOB's item list, or the quantity is 0).`
+        ? `Every line above that isn't faded counts in the dashboard's buildable figures, and in the potential pack pull a component's page shows; a faded line doesn't (hover over its quantity or source to see why).`
         : "Every line above counts in the dashboard's buildable figures, and in the potential pack pull a component's page shows."
     }
       A component's demand comes from the builds MYOB records, not from this recipe.
@@ -5169,10 +5204,28 @@ function recipePanelHtml(d, i) {
 }
 
 /**
+ * 1.23: the AutoBuilds whose builds used this item though MYOB's recipe for them
+ * doesn't list it. Those lines are shown faded on the kits' pages and not counted,
+ * so Used in doesn't list the kits; this says where the item was seen instead.
+ */
+function seenNotCountedHtml(d) {
+  const list = Array.isArray(d.seenNotCountedIn) ? d.seenNotCountedIn : [];
+  if (!list.length) return "";
+  const links = list.map(
+    (p) => `${itemLink(p.uid, p.number ?? "—")} <span class="muted">(${qty(p.buildCount)} build${p.buildCount === 1 ? "" : "s"})</span>`,
+  );
+  const named = links.length === 1 ? links[0] : `${links.slice(0, -1).join(", ")} and ${links[links.length - 1]}`;
+  return `<p class="hint used-in-seen">Builds of ${named} also used this item, but ${
+    list.length === 1 ? "MYOB's recipe for that kit doesn't" : "MYOB's recipes for those kits don't"
+  } list it, so it isn't counted there: it shows faded, as not counted, on ${list.length === 1 ? "its page" : "their pages"}.</p>`;
+}
+
+/**
  * "Used in" as before, plus (1.22, plan B2(e)) a switch to every product the
  * item ends up in, at every level up to six, each with the way there.
  */
 function usedInPanelHtml(d) {
+  const seen = seenNotCountedHtml(d);
   const direct = d.whereUsed.length
     ? `<div class="table-wrap"><table>
       <thead><tr><th>Product</th><th class="num">Qty per</th><th class="num">Product free stock</th><th>Source</th></tr></thead>
@@ -5188,10 +5241,12 @@ function usedInPanelHtml(d) {
         )
         .join("")}</tbody>
     </table></div>`
-    : '<p class="muted">Not used in any tracked finished product.</p>';
+    : seen
+      ? '<p class="muted">Not in any counted recipe.</p>'
+      : '<p class="muted">Not used in any tracked finished product.</p>';
   const all = Array.isArray(d.usedInAll) ? d.usedInAll : [];
   const deeper = all.filter((a) => a.depth > 1).length;
-  if (!deeper) return `<section class="panel" id="item-used-in"><h2>Used in (finished products)</h2>${direct}</section>`;
+  if (!deeper) return `<section class="panel" id="item-used-in"><h2>Used in (finished products)</h2>${direct}${seen}</section>`;
   const levels = Math.max(...all.map((a) => a.depth));
   return `<section class="panel" id="item-used-in">
     <h2>Used in (finished products)</h2>
@@ -5215,6 +5270,7 @@ function usedInPanelHtml(d) {
       </table></div>
       <p class="hint">Each product once, by its shortest way there, up to six levels.</p>
     </div>
+    ${seen}
   </section>`;
 }
 
@@ -5988,7 +6044,7 @@ async function renderProducts() {
       <div>
         <h1>Products &amp; BOM</h1>
         <p class="page-sub">Finished products and what they are made of. The recipe is MYOB's own AutoBuild recipe (its Bill of
-        Materials) where MYOB has one, plus any part some builds used that MYOB's recipe doesn't list (labelled); otherwise it
+        Materials) where MYOB has one (a part some builds used that it doesn't list is shown, not counted); otherwise it
         comes from the builds MYOB recorded, or Allied staff entered it.
         Where each line comes from is always shown. Staff see MYOB's AutoBuilds, read only, on the AutoBuild page.</p>
       </div>
@@ -6904,7 +6960,7 @@ async function renderData() {
         stock quantities re-read in full every sync, never filtered by MYOB's LastModified.</p>
         <p class="hint">Recipes in use: <strong>${qty(d.counts?.bom_effective)}</strong> across
         ${qty(d.counts?.bom_parents)} products. Where each came from (Allied-entered first, then MYOB's
-        recipe, then lines seen in builds) — on file: MYOB ${qty(d.counts?.bom_myob)} · seen in builds
+        recipe, then lines seen in builds, which count only for kits MYOB has no recipe for) — on file: MYOB ${qty(d.counts?.bom_myob)} · seen in builds
         ${qty(d.counts?.bom_derived)} · Allied-entered ${qty(d.counts?.bom_user)}.</p>
       </section>
 
@@ -7038,8 +7094,8 @@ async function renderData() {
         <dd>MYOB's own recipe (its Bill of Materials) is read from each item and covers the items on MYOB's
         Auto-Build list; it is the main source. Recipes are also worked out from MYOB build transactions with a
         single finished item ("Seen in N builds", more certain as more builds agree): the whole recipe for a kit
-        MYOB has no recipe for, plus any part some builds used beside MYOB's recipe. Anything MYOB does not
-        record can be entered by hand on Products &amp; BOM.</dd>
+        MYOB has no recipe for. A part some builds used that MYOB's recipe doesn't list is shown on the item's
+        page, faded, and not counted. Anything MYOB does not record can be entered by hand on Products &amp; BOM.</dd>
         <dt>Minimum stock levels</dt>
         <dd>Allied's own, set under Purchasing › Minimum stock review: average monthly consumption over a chosen
         window (6, 12 or 18 months) × the supplier's lead time in months — the stock needed to see out the wait

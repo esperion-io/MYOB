@@ -573,3 +573,83 @@ test("a search for a kit's own code (the AutoBuild tag on its page) never says n
   assert.match(list, /const recipeParents = new Set\(parents\.map\(\(p\) => p\.uid\)\);/);
   assert.match(list, /if \(it\) list\.component = \{/);
 });
+
+/* ---------- 1.23: an item MYOB has a recipe for counts only MYOB's lines and Allied's ---------- */
+
+test("the dashboard's recipe leaves out lines seen in builds on an item MYOB has a recipe for, and only those", () => {
+  const schema = source("src/sync/schema.ts");
+  const view = schema.slice(schema.indexOf("`CREATE OR REPLACE VIEW effective_bom AS"), schema.indexOf("CASE source WHEN 'user' THEN 0 WHEN 'myob' THEN 1 ELSE 2 END`"));
+  assert.match(view, /FROM platform_bom pb\n\s*WHERE pb\.source <> 'derived'\n\s*OR NOT EXISTS \(SELECT 1 FROM myob_item_bom m WHERE m\.parent_uid = pb\.parent_uid\)\n\s*UNION ALL/);
+  // Columns unchanged, so a 1.22 boot (CREATE OR REPLACE with the old body) puts it back, and kit_form still reads it.
+  assert.match(view, /SELECT DISTINCT ON \(parent_uid, component_uid\)\n\s*parent_uid, component_uid, source, qty_per, build_count,\n\s*last_observed, confidence, updated_at/);
+  assert.match(schema, /CASE source WHEN 'user' THEN 0 WHEN 'myob' THEN 1 ELSE 2 END`/, "user, then MYOB, then derived, as before");
+});
+
+test("a line seen in builds but not counted is shown, faded, with its builds; it doesn't make the recipe incomplete", () => {
+  // BP24100G on the 5 Dec copy: MYOB lists the bolt and WR24443G; builds also used WR24503G (12 builds).
+  const r = buildItemRecipe({
+    stored: [stored("bolt", 4), stored("wr44", 8)],
+    myobRaw: parseMyobRecipe({ Quantity: 1, Items: [bomLine("bolt", "BN24100G", 4), bomLine("wr44", "WR24443G", 8)] }, "bp"),
+    effective: [
+      eff("bolt", { qtyPer: 4 }),
+      eff("wr44", { qtyPer: 8 }),
+      // No longer in effective_bom: qtyPer null, seen in builds filled.
+      eff("wr50", { qtyPer: null, source: null, number: "WR24503G", seenQtyPer: 8, seenBuildCount: 12, seenConfidence: 1, freeStock: 16 }),
+      eff("ghost", { qtyPer: null, source: null, known: false, number: null, isActive: null, isInventoried: null, freeStock: null, seenQtyPer: 1, seenBuildCount: 1 }),
+      // An Allied line still counts.
+      eff("cap", { source: "user", qtyPer: 1 }),
+    ],
+    locationOf: () => where(10),
+  })!;
+  const by = new Map([...r.lines, ...r.notCountedLines].map((l) => [l.componentUid, l]));
+  const wr50 = by.get("wr50")!;
+  assert.deepEqual([wr50.kind, wr50.counts, wr50.qtyPer, wr50.seenQtyPer, wr50.buildCount, wr50.confidence, wr50.builds], ["seen_in_builds", false, null, 8, 12, 1, null]);
+  assert.equal(by.get("cap")!.counts, true);
+  assert.equal(r.extraLines, 1, "only the Allied line is an extra the dashboard counts");
+  assert.equal(r.seenNotCounted, 2);
+  assert.equal(r.incomplete, false, "a missing component on a line that doesn't count doesn't make the recipe incomplete");
+  // The recipe's lines are what they were in 1.22; the ones shown but not counted are kept apart, so a 1.22 tab never draws them.
+  assert.deepEqual(r.lines.map((l) => l.componentUid), ["bolt", "wr44", "cap"]);
+  assert.deepEqual(r.notCountedLines.map((l) => l.componentUid), ["wr50", "ghost"]);
+  // A kit with no MYOB recipe keeps counting what builds used: nothing there is "not counted".
+  const builds = buildItemRecipe({ stored: [], myobRaw: null, effective: [eff("a", { source: "derived", seenQtyPer: 1, seenBuildCount: 3 })], locationOf: noLocation })!;
+  assert.deepEqual([builds.lines[0].counts, builds.seenNotCounted, builds.lines[0].seenQtyPer, builds.notCountedLines], [true, 0, null, []]);
+});
+
+test("the list says how many lines are shown but not counted, on MYOB recipes only", () => {
+  const l = assembleAutobuildList({
+    parents: [parent("k", { seenLines: 2 }), parent("b", { myobLines: 0, makes: null, seenLines: 3 })],
+    figures: new Map(),
+    locationOf: () => null,
+    include: parseInclude("all"),
+    items: new Map(),
+    parentsOf: new Map(),
+  });
+  assert.deepEqual(l.rows.map((r) => [r.uid, r.seenLines]), [["k", 2], ["b", 0]]);
+  const ab = source("src/insights/autobuild.ts");
+  assert.match(ab, /AND NOT EXISTS \(SELECT 1 FROM effective_bom e WHERE e\.parent_uid = d\.parent_uid AND e\.component_uid = d\.component_uid\)/, "the view decides what counts, so the list and the item page agree");
+  const q = source("src/insights/queries.ts");
+  assert.match(q, /derivedRows\.has\(pairKey\) && myobParents\.has\(r\.parentUid\)/, "the import preview says a line on an MYOB recipe adds a counted line, not that it overrides one");
+});
+
+test("1.23: item pages add seenNotCountedIn, the MYOB-recipe kits whose builds used the item but don't count it", () => {
+  const q = readFileSync(join(ROOT, "src/insights/queries.ts"), "utf8");
+  const ab = readFileSync(join(ROOT, "src/insights/autobuild.ts"), "utf8");
+  assert.match(q, /\n\s+seenNotCountedIn,\n\s+potentialParents/, "an added key beside recipe and usedInAll");
+  assert.match(q, /itemSeenNotCountedIn\(uid\)\.catch\(/, "a failure costs the addition, never the page");
+  const fn = ab.slice(ab.indexOf("export async function itemSeenNotCountedIn"), ab.indexOf("export async function itemUsedInAll"));
+  assert.match(fn, /d\.source = 'derived'/);
+  assert.match(fn, /EXISTS \(SELECT 1 FROM myob_item_bom m WHERE m\.parent_uid = d\.parent_uid\)/);
+  assert.match(fn, /NOT EXISTS \(SELECT 1 FROM effective_bom e WHERE e\.parent_uid = d\.parent_uid AND e\.component_uid = d\.component_uid\)/,
+    "only lines the dashboard's recipe leaves out, so a 1.22 view (which counts them) gives none");
+});
+
+test("1.23: a kit that still reaches the part through a sub-assembly is not named as 'not counted there'", () => {
+  const ab = readFileSync(join(ROOT, "src/insights/autobuild.ts"), "utf8");
+  const fn = ab.slice(ab.indexOf("export async function itemSeenNotCountedIn"), ab.indexOf("export async function itemUsedInAll"));
+  // 1THR16G on the 8 Dec copy: SBKIT16510G's builds used it as a line of its own (not counted), and it counts there through SB16510G.
+  assert.match(fn, /const reached = new Set\(ancestorsOf\(uid, await readParentsOf\(\)\)\.map\(\(a\) => a\.uid\)\);/);
+  assert.match(fn, /\.filter\(\(row\) => !reached\.has\(String\(row\.uid\)\)\)/);
+  const parentsOf = new Map([["1thr", [{ parentUid: "sb16510g" }]], ["sb16510g", [{ parentUid: "sbkit16510g" }]]]);
+  assert.ok(ancestorsOf("1thr", parentsOf).some((a) => a.uid === "sbkit16510g"), "the walk the filter uses reaches the kit through the sub-assembly");
+});

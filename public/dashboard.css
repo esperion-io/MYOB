@@ -1722,6 +1722,7 @@ tbody.move-group tr.move-head td:nth-child(5) { white-space: normal; min-width: 
 #ab-q { min-width: 52ch; }
 /* A note under a table: clear of its last rule (".panel .hint" pulls a note up under a heading). */
 .panel :is(.table-wrap, .explain) + .hint { margin-top: 0.5rem; }
+#item-used-in .used-in-seen { margin-top: 0.5rem; }
 .ab-component { margin: 0 0 0.6rem; }
 .recipe-head { margin: 0 0 0.5rem; }
 .recipe-head strong { font-variant-numeric: tabular-nums; }

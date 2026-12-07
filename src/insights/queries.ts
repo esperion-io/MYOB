@@ -37,6 +37,7 @@ import {
   assembleAutobuildList,
   BOM_MAX_DEPTH,
   itemRecipeBlock,
+  itemSeenNotCountedIn,
   itemUsedInAll,
   locationsOrNull,
   parseInclude,
@@ -2425,7 +2426,7 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
    * additions beside components, componentTree and whereUsed, which are left
    * exactly as they were. A failure costs the addition, never the page.
    */
-  const [recipe, usedInAll] = await Promise.all([
+  const [recipe, usedInAll, seenNotCountedIn] = await Promise.all([
     // The full structure's components too, when there is more than one level (B2: each component with its default location).
     itemRecipeBlock(uid, win.asAt, buildability?.multiLevel ? tree.map((r) => String(r.component_uid)) : []).catch((err: unknown) => {
       console.error("Item recipe could not be read:", err instanceof Error ? err.message : err);
@@ -2433,6 +2434,11 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
     }),
     itemUsedInAll(uid).catch((err: unknown) => {
       console.error("Item used-in (all levels) could not be read:", err instanceof Error ? err.message : err);
+      return null;
+    }),
+    // 1.23, additive: the AutoBuilds whose builds used this item though MYOB's recipe doesn't list it (not counted).
+    itemSeenNotCountedIn(uid).catch((err: unknown) => {
+      console.error("Item seen-not-counted could not be read:", err instanceof Error ? err.message : err);
       return null;
     }),
   ]);
@@ -2491,6 +2497,8 @@ export async function itemDetail(uid: string, opts?: Partial<DemandWindow>) {
     // 1.22, additive (plan B2, B4): the recipe, labelled line by line, and "Used in" at every level.
     recipe,
     usedInAll,
+    // 1.23, additive: where this item was seen in builds but isn't counted (MYOB's recipe doesn't list it).
+    seenNotCountedIn,
     potentialParents: potentialParents.rows,
     freshness: freshness.rows,
     window: win,
@@ -3444,6 +3452,11 @@ export async function bomImport(
     `SELECT parent_uid, component_uid, source, qty_per::float8 AS qty_per, build_count
      FROM platform_bom`,
   );
+  // 1.23: on an item MYOB has a recipe for, a line seen in builds that MYOB's recipe doesn't list
+  // doesn't count, so an Allied row for it adds a counted line rather than overriding one.
+  const myobParents = new Set(
+    (await pool.query(`SELECT DISTINCT parent_uid FROM myob_item_bom`)).rows.map((r) => String(r.parent_uid)),
+  );
   const userRows = new Map<string, number>();
   const derivedRows = new Map<string, { qty: number; builds: number }>();
   // MYOB's own recipe lines: an Allied row for one of these replaces MYOB's quantity (Allied rows come first).
@@ -3533,6 +3546,10 @@ export async function bomImport(
     } else if (myobPairs.has(pairKey)) {
       res.action = "override_myob";
       res.detail = `Replaces MYOB's quantity (${q4(myobPairs.get(pairKey)!)} per item); MYOB's recipe itself is not changed.`;
+    } else if (derivedRows.has(pairKey) && myobParents.has(r.parentUid)) {
+      const d = derivedRows.get(pairKey)!;
+      res.action = "new";
+      res.detail = `Adds a line MYOB's recipe doesn't list. Builds used it (${q4(d.qty)} per item, ${d.builds} build${d.builds === 1 ? "" : "s"}), but it isn't counted now; once saved it counts in buildable.`;
     } else if (derivedRows.has(pairKey)) {
       const d = derivedRows.get(pairKey)!;
       res.action = "override_derived";
