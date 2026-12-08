@@ -113,9 +113,8 @@ const UI_VERSION = "1.22.0";
 const RELEASES = [
   {
     version: "1.22.0",
-    // Set to the ship date when it ships (planned Fri 29 Jan 2027 with the staff-view tidy-up, plan §10 R4;
-    // it is read-only, so any normal release window will do).
-    date: "2027-01-29",
+    // The ship date: pushed on the morning of Wed 9 Dec 2026 NZ, at Anthony's request (planned for an evening window).
+    date: "2026-12-09",
     stage: "Stage 24: AutoBuild visibility",
     title: "AutoBuild: MYOB's recipes, where the parts are, what each goes into",
     summary: "A new AutoBuild page lists every item on MYOB's Auto-Build list: how many one batch makes, how many the parts allow and where it is kept. Type a component's code to see every AutoBuild that uses it. Item pages show MYOB's recipe.",
