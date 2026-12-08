@@ -956,12 +956,12 @@ Rollback: R1 (redeploy 1.21, 76b6ca3). 1.22 adds no column, view or setting, so 
 
 ## Stage 25 deploy: AutoBuild counts MYOB's recipe
 
-A number-moving release (plan B4, Anthony 7 Dec 2026). Ship it on its own evening after 1.22 has soaked a business day. No snapshot is needed: it writes no platform table; the only database change is the `effective_bom` view's rows, which a 1.22 boot restores.
+A number-moving release (plan B4, Anthony 7 Dec 2026). Ship it on its own evening after 1.22 has soaked a business day (1.22 went live on 9 Dec 2026, 11:00 NZ: `89862f1`, tag `v1.22.0`). No snapshot is needed: it writes no platform table; the only database change is the `effective_bom` view's rows, which a 1.22 boot restores.
 
 Before the evening:
 - [ ] Set the 1.23.0 RELEASES entry's `date` to the ship date.
 - [ ] Update the 1.23.0 RELEASES entry's `numbersShort`, `numbers` and `check` to the re-derived figures (the release note is that text), then `DATABASE_URL= npm run build`.
-- [ ] Refresh the local copy; capture 1.22 (`allied-check-1.22-preview`, detached at the 1.22 commit) and this tree back to back; `diff --allow scripts/expected/1.23.0.json`: 0 not allowed in the standard files. Re-derive the before/after table above from the two captures (the kits that move depend on stock on the day) with `stage-check expect`, and send it to Allied with the release note before the deploy (the rule for a number-moving release).
+- [ ] Refresh the local copy; capture 1.22 (`allied-check-1.22-preview`, detached at the shipped 1.22 commit, `89862f1`, tag `v1.22.0`) and this tree back to back; `diff --allow scripts/expected/1.23.0.json`: 0 not allowed in the standard files. Re-derive the before/after table above from the two captures (the kits that move depend on stock on the day) with `stage-check expect`, and send it to Allied with the release note before the deploy (the rule for a number-moving release).
 - [ ] Rollback rehearsal on the same copy: 1.22 restarted after this tree has booted gives 0 differences against the first 1.22 capture (7 Dec: 0).
 
 On the evening (pre-flight and window as for any deploy):
@@ -969,7 +969,7 @@ On the evening (pre-flight and window as for any deploy):
 2. [ ] BP24100G's item page lists WR24503G faded as not counted, and buildable equals MYOB's own recipe's.
 3. [ ] Send the release note.
 
-Rollback: R1, redeploy 1.22 (the 1.22 commit). Its boot runs `CREATE OR REPLACE VIEW effective_bom` with the 1.22 rows, so every figure returns to 1.22's (rehearsed 7 Dec: 0 differences).
+Rollback: R1, redeploy 1.22 (`89862f1`, tag `v1.22.0`). Its boot runs `CREATE OR REPLACE VIEW effective_bom` with the 1.22 rows, so every figure returns to 1.22's (rehearsed 7 Dec: 0 differences).
 
 ## Snapshots and data changes
 
