@@ -321,6 +321,17 @@ Plan B4's decision (Anthony, 7 Dec 2026, on the B0 profile): for an item MYOB ha
 - **Also on screen.** A part that only some builds used beside an MYOB recipe now says where it was seen, in place of "Not used in any tracked finished product." (N27S16: "Not in any counted recipe. Builds of BP27120S16 … also used this item, but MYOB's recipes for those kits don't list it, so it isn't counted there"); item pages add `seenNotCountedIn` (additive; empty on a 1.22 view), leaving out any kit that still reaches the part through a sub-assembly (there it counts: 1THR16G counts in SBKIT16510G through SB16510G). The AutoBuild search no longer lists those kits for such a part, since the line doesn't count; a part in no counted recipe reads "it isn't in any recipe the dashboard counts" and points to its page. The glossary's Recipe source and Data & Sync's recipe line and definitions say that lines seen in builds count only for kits MYOB has no recipe for. The Products & BOM recipe import previews such a line on an MYOB recipe as adding a line MYOB's recipe doesn't list (`action` "new", where it was "override_derived"; saving one makes it an Allied line, which counts).
 - **Stage 25 deploy:** see below.
 
+## What 1.24 changes
+
+Allied's feedback on the item page (Paul's team, 9 Dec 2026): "Can the latest movements show incoming and outgoing movements, or the purchase history section is moved to where the Stock outlook section is located", and "minimise or maximise buttons on the different sections on the full item view". Anthony: simple changes; add Minimise all and Expand all. Browser only (`public/item-panels.js`, `dashboard.js`, `dashboard.css`); no `src/` change and no new field.
+
+- **Why the movements looked outgoing-only.** Latest movements already lists every kind, but stops at 60 lines in whole documents. On a busy item that is the last 2 to 7 weeks, nearly all stock going out (sales, and builds that use the part: WR16301.5S16's 60 lines are 56 builds, 2 sales, 2 adjustments), so its last delivery is off the list (9 Dec copy: WR16301.5S16's is line 80, N16S16M's 81, BP1675G's 332; 25 of the 708 items with stock coming in over 12 months show none). Purchase history, the latest 15 bills from its own query, has them, but sat at the foot of the left-hand column. In/out tabs on the movements (a per-direction list from the server) are held back until staff have seen the move.
+- **Purchase history moves** to the top of the lower right-hand column, Stock outlook straight under it, when the item has bills (`purchasesOnTop`). Under 980px the columns stack (left, then right), so there it is where it was, just above Stock outlook. An item never billed (38% of items that moved in 12 months: kits Allied build) keeps it at the foot of the left-hand column, so its page doesn't open on an empty panel. Same panel, same query, now `purchaseHistoryPanelHtml` with `id="item-purchases"`.
+- **Minimise.** Every item-page panel in `ITEM_PANELS` (16 ids; Demand, Purchasing suggestion and Why this risk score gain ids) gets a −/+ button at its top right, beside the heading rather than in it (so the heading's accessible name and a badge's wrapping are unchanged); the heading can be clicked too, except on a link, field or other button in it. Minimise all / Expand all sit beside "← Inventory". Minimised is the class `is-min` on the section and one screen-only rule hides everything but the heading and the button, so printing shows every panel and the panel's own `display` and `hidden` (the Kit panel, Used in's switch) are never touched. The stock trail and Suppliers replace their whole panel, heading included, when they load and after every save; the section outlives that, and a `MutationObserver` on its children puts the button back (it adds a child itself, finds the button there next time, and stops). The loaders are unchanged.
+- **Remembered** per person in the browser, `afItemPanelsMin.<user id>` (a JSON list of ids in page order; unreadable reads as nothing minimised; empty forgets the entry), so the next person on a shared PC starts with every panel open. Minimise all stores every id, so the next item opens folded too, including panels the current item doesn't have. A jump link to a minimised panel (`data-scroll-to`: Potential pack pull, On order ↓, How the stock figure was reached ↓) opens it for that visit without changing what is remembered.
+- **Not changed:** the Purchasing and Order list drill-downs (their own latest-movements preview), and the two panels drawn only for a server before 1.21 (no id, no button).
+- **Deploy:** as any UI release; nothing is written and no figure moves. Capture before and after, `diff --allow scripts/expected/1.24.0.json`: only `release`, 0 not allowed. In the browser: open WR16301.5S16 (Purchase history just above Stock outlook on the right, newest bill first), a kit with no bills (BP1675S16: Purchase history at the foot of the left column), minimise a panel and open another item, Minimise all, Expand all. Rollback is a pure revert (R1, redeploy 1.23); the remembered entries are ignored by 1.23.
+
 ## The live service
 
 The live service is **not** what `render.yaml` describes. `render.yaml` names `allied-myob-bridge` on the free plan with a partial env list; it is not applied to anything. The live service is:
@@ -968,6 +979,22 @@ On the evening (pre-flight and window as for any deploy):
 3. [ ] Send the release note.
 
 Rollback: R1, redeploy 1.22 (`89862f1`, tag `v1.22.0`). Its boot runs `CREATE OR REPLACE VIEW effective_bom` with the 1.22 rows, so every figure returns to 1.22's (rehearsed 7 Dec: 0 differences).
+
+## Stage 26 deploy: Item page panels
+
+A UI release (1.24.0): browser only, no figure moves, nothing is written. 1.23 went live on 9 Dec 2026 (`db60f20`, tag `v1.23.0`).
+
+Before the evening:
+- [ ] Set the 1.24.0 RELEASES entry's `date` to the ship date, then `DATABASE_URL= npm run build`.
+- [ ] Refresh the local copy; capture 1.23 (`main`, `db60f20`) and this tree back to back; `diff --allow scripts/expected/1.24.0.json`: only `release`, 0 not allowed.
+- [ ] Retake the item-page screenshots in any staff guide that has them (the panels' order and the new buttons).
+
+On the evening (pre-flight and window as for any deploy):
+1. [ ] Capture before, push, wait for `release.version` = `1.24.0`, capture after, `diff --allow scripts/expected/1.24.0.json`: 0 not allowed.
+2. [ ] In the browser: WR16301.5S16 shows Purchase history just above Stock outlook on the right; minimise one panel, open another item, it is still minimised; Expand all opens every panel.
+3. [ ] Send the release note (the 1.24.0 What's new entry).
+
+Rollback: R1, redeploy 1.23 (`db60f20`, tag `v1.23.0`). Nothing to undo: 1.23 ignores the remembered panel entries in the browser.
 
 ## Snapshots and data changes
 

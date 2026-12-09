@@ -1735,3 +1735,23 @@ tbody.move-group tr.move-head td:nth-child(5) { white-space: normal; min-width: 
 .recipe-table .loc-code.muted { font-weight: 400; color: var(--muted); }
 a.badge { text-decoration: none; }
 .used-in-switch { margin: 0 0 0.5rem; }
+
+/* Item page panels (1.24): Minimise all / Expand all at the top, a −/+ at the top right of each panel.
+   The button sits beside the heading, not in it, so a heading with a badge wraps as before. */
+.item-head-bar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; margin-bottom: 0.5rem; }
+.item-head-bar .crumbs { margin: 0; }
+.item-panels-all { display: flex; gap: 0.4rem; }
+.panel.can-min { position: relative; }
+.panel.can-min > h2 { padding-right: 2.2rem; cursor: pointer; user-select: none; }
+.panel-min-btn {
+  position: absolute; top: 0.7rem; right: 0.8rem; width: 1.6rem; height: 1.6rem; padding: 0;
+  border: 1px solid var(--line); border-radius: 4px; background: var(--panel);
+  color: var(--muted); font: inherit; font-size: 0.95rem; line-height: 1; cursor: pointer;
+}
+.panel-min-btn:hover { color: var(--ink-deep); background: var(--paper); }
+.panel-min-btn:focus-visible { outline: 2px solid var(--brand, #b8622a); outline-offset: 1px; }
+/* Screen only: a printed item page shows every panel in full. */
+@media screen {
+  .panel.is-min > :not(h2, .panel-min-btn) { display: none; }
+  .panel.is-min > h2 { margin-bottom: 0; }
+}

@@ -49,6 +49,16 @@ import { figuresLine, hasUnseen, newVersions, releaseDays, releaseTitle } from "
 import { inventoryHashFor, overviewTileHash, overviewTileState, usedInCount, usedInTitle } from "./inventory.js";
 import { idleState, landingRoute, navVisible, signInProblem, unauthorisedKind, viewAllowed } from "./session.js";
 import { renderUsersPage } from "./users.js";
+import {
+  ITEM_PANELS,
+  everyPanel,
+  minimiseButtonLabel,
+  minimisedStoreName,
+  minimisedText,
+  purchasesOnTop,
+  readMinimised,
+  withPanel,
+} from "./item-panels.js";
 import { renderActivityPage } from "./activity.js";
 import { nzDateTime } from "./activity.js";
 import {
@@ -108,9 +118,27 @@ import {
  * its entry, marked `withdrawn: "<the version that withdrew it>"`, so the list
  * still explains what was live on a given day.
  */
-const UI_VERSION = "1.23.0";
+const UI_VERSION = "1.24.0";
 
 const RELEASES = [
+  {
+    version: "1.24.0",
+    // Provisional: set to the day it ships.
+    date: "2026-12-09",
+    stage: "Stage 26: Item page panels",
+    title: "Item pages: Purchase history moved up, and panels you can minimise",
+    summary: "Purchase history now sits just above Stock outlook, so a busy item's latest deliveries are easy to find. Every panel has a − button to fold it to its heading, with Minimise all and Expand all at the top. Your choice is kept on this browser.",
+    numbersChanged: false,
+    changes: [
+      "Purchase history (MYOB's latest bills: date, supplier, quantity, unit cost) now sits just above Stock outlook: on a wide screen, beside Latest movements rather than below the demand chart. On a busy item the latest movements are mostly stock going out (sales, and builds that use it), so its deliveries drop off that list; Purchase history shows them. An item with no bills (a kit Allied build) keeps it where it was. On a narrow screen, where the panels stack, it stays where it was.",
+      "Every panel on an item page has a − button at its top right. Press it, or the heading, to fold the panel down to its heading; press + to open it again.",
+      "Minimise all and Expand all sit at the top of the item page. Minimise all folds every panel, on every item you open next, until you expand them again.",
+      "What you minimise is remembered for you on this browser, so a panel you never use stays out of the way on every item. Someone else signing in on the same computer sees every panel open.",
+      "A link that jumps to a panel (Potential pack pull, On order ↓, How the stock figure was reached ↓) opens it if it is minimised. A printed item page shows every panel in full.",
+    ],
+    numbers: "None. Every figure, list and export is exactly as before; only where Purchase history sits, and which panels are open, changes.",
+    check: "Open WR16301.5S16 on a wide screen: Purchase history sits just above Stock outlook on the right, newest bill first. Press − on Why this risk score, then open another item: it is still minimised. Press Expand all: every panel opens.",
+  },
   {
     version: "1.23.0",
     // The ship date: pushed on Wed 9 Dec 2026 NZ, the same day as 1.22, at Anthony's request.
@@ -5292,7 +5320,13 @@ async function renderItem(uid) {
   main.innerHTML = `
     ${historicalNotice(d)}
     <div class="item-head">
-      <p class="crumbs"><a href="#/inventory">&larr; Inventory</a></p>
+      <div class="item-head-bar">
+        <p class="crumbs"><a href="#/inventory">&larr; Inventory</a></p>
+        <div class="item-panels-all no-print">
+          <button type="button" class="btn small" id="item-panels-min" title="Fold every panel down to its heading, on every item">Minimise all</button>
+          <button type="button" class="btn small" id="item-panels-open" title="Open every panel">Expand all</button>
+        </div>
+      </div>
       <h1 class="item-title">${esc(i.number ?? "—")} · ${esc(i.name ?? "")}</h1>
       <p class="page-sub">${esc(i.description ?? "")}</p>
       <p class="page-sub">
@@ -5361,7 +5395,7 @@ async function renderItem(uid) {
       <div>
         ${Array.isArray(d.movementGroups) ? movementGroupsPanelHtml(d) : ""}
 
-        <section class="panel">
+        <section class="panel" id="item-demand">
           <h2>Demand — ${d.chartMonths ?? 12} months to ${dateFmt(windowState.asAt)}</h2>
           <p class="hint">Dark = direct sales (invoice lines). Orange = consumed by builds of finished products. These are separate MYOB movements — never double counted.</p>
           <div class="bars">${demandBarsHtml(d.monthlyDemand, 100, d.chartMonths ?? 12)}</div>
@@ -5403,33 +5437,17 @@ async function renderItem(uid) {
           </table></div>
         </section>`}
 
-        <section class="panel">
-          <h2>Purchase history</h2>
-          ${d.sourcesAsAt ? `<p class="hint">MYOB bills, ${esc(asAtWords(d.sourcesAsAt.purchases))}.</p>` : ""}
-          <div class="table-wrap"><table>
-            <thead><tr><th>Date</th><th>Supplier</th><th class="num">Qty</th><th class="num">Unit cost</th></tr></thead>
-            <tbody>
-              ${
-                d.purchases.length
-                  ? d.purchases
-                      .map(
-                        (p) => `<tr><td>${dateFmt(p.date)}</td><td>${esc(p.supplier_name ?? "—")}</td>
-                        <td class="num">${qty(p.qty)}</td><td class="num">${price(p.unit_price)}</td></tr>`,
-                      )
-                      .join("")
-                  : '<tr><td colspan="4" class="muted">No bills for this item in the synced window.</td></tr>'
-              }
-            </tbody>
-          </table></div>
-        </section>
+        ${purchasesOnTop(d.purchases) ? "" : purchaseHistoryPanelHtml(d)}
       </div>
 
       <div>
+        ${purchasesOnTop(d.purchases) ? purchaseHistoryPanelHtml(d) : ""}
+
         ${outlookPanelHtml(i, d)}
 
         ${
           s
-            ? `<section class="panel">
+            ? `<section class="panel" id="item-suggestion">
                 <h2>Purchasing suggestion</h2>
                 <div class="explain">
                   <strong>Order ~${qty(s.qty)} units.</strong>
@@ -5460,7 +5478,7 @@ async function renderItem(uid) {
             : ""
         }
 
-        <section class="panel">
+        <section class="panel" id="item-risk">
           <h2>Why this risk score</h2>
           ${
             i.risk.factors.length
@@ -5517,17 +5535,146 @@ async function renderItem(uid) {
     </div>`;
 
   // Hash links would be swallowed by the router, so in-page jumps scroll by hand.
+  // A jump to a minimised panel opens it first, for this visit only: it stays
+  // minimised on the next item, as the person chose.
   main.querySelectorAll("[data-scroll-to]").forEach((el) =>
-    el.addEventListener("click", () =>
-      scrollIntoViewSafely(document.getElementById(el.dataset.scrollTo)),
-    ),
+    el.addEventListener("click", () => {
+      const target = document.getElementById(el.dataset.scrollTo);
+      if (target?.classList.contains("is-min")) setPanelMinimised(target, false);
+      scrollIntoViewSafely(target);
+    }),
   );
 
+  wireItemPanels();
   wireUsedInLevels();
   renderItemTags(uid, d.item.tags ?? []);
   loadItemLedger(uid);
   loadItemSuppliers(uid);
   renderItemKit(uid, d.item);
+}
+
+/**
+ * Purchase history: MYOB's latest bills for the item. Its own panel since 1.24,
+ * drawn at the top of the right-hand column when the item has bills, at the
+ * foot of the left-hand column when it has none (purchasesOnTop).
+ */
+function purchaseHistoryPanelHtml(d) {
+  return `<section class="panel" id="item-purchases">
+          <h2>Purchase history</h2>
+          ${d.sourcesAsAt ? `<p class="hint">MYOB bills, ${esc(asAtWords(d.sourcesAsAt.purchases))}.</p>` : ""}
+          <div class="table-wrap"><table>
+            <thead><tr><th>Date</th><th>Supplier</th><th class="num">Qty</th><th class="num">Unit cost</th></tr></thead>
+            <tbody>
+              ${
+                d.purchases.length
+                  ? d.purchases
+                      .map(
+                        (p) => `<tr><td>${dateFmt(p.date)}</td><td>${esc(p.supplier_name ?? "—")}</td>
+                        <td class="num">${qty(p.qty)}</td><td class="num">${price(p.unit_price)}</td></tr>`,
+                      )
+                      .join("")
+                  : '<tr><td colspan="4" class="muted">No bills for this item in the synced window.</td></tr>'
+              }
+            </tbody>
+          </table></div>
+        </section>`;
+}
+
+/* ---------- 1.24: minimise and expand the item page's panels ---------- */
+
+/** This person's minimised panels, as remembered in this browser (item-panels.js). */
+function minimisedPanels() {
+  return readMinimised(readStored(minimisedStoreName(session?.user?.id)));
+}
+
+function rememberMinimised(ids) {
+  const name = minimisedStoreName(session?.user?.id);
+  const text = minimisedText(ids);
+  if (text == null) forgetStored(name);
+  else writeStored(name, text);
+}
+
+/** The item page's panels that can be minimised, as drawn now. */
+function itemPanelSections() {
+  return ITEM_PANELS.map((id) => main.querySelector(`section.panel#${id}`)).filter(Boolean);
+}
+
+/** Minimise or open one panel on screen, its button following. Remembering it is the caller's. */
+function setPanelMinimised(section, minimised) {
+  section.classList.toggle("is-min", minimised);
+  syncMinimiseButton(section);
+}
+
+/**
+ * The −/+ button beside a panel's heading (top right of the panel), named for
+ * the panel. It sits next to the heading, not in it, so a screen reader names
+ * the heading once and a heading with a badge wraps as before. Added again
+ * whenever a panel redraws itself.
+ */
+function syncMinimiseButton(section) {
+  const head = section.querySelector(":scope > h2");
+  if (!head) return;
+  let btn = section.querySelector(":scope > .panel-min-btn");
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "panel-min-btn no-print";
+    btn.setAttribute("aria-controls", section.id);
+    head.after(btn);
+  }
+  // The heading's own words, without a badge beside them ("Demand hiding in packs").
+  const title = [...head.childNodes]
+    .filter((n) => n.nodeType === Node.TEXT_NODE)
+    .map((n) => n.textContent)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const minimised = section.classList.contains("is-min");
+  const label = minimiseButtonLabel(title, minimised);
+  btn.textContent = minimised ? "+" : "−";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("aria-expanded", String(!minimised));
+}
+
+/**
+ * Minimise and expand (1.24, Allied's feedback of 9 Dec 2026): a −/+ button on
+ * each panel's heading (the heading itself can be clicked too), and Minimise
+ * all / Expand all at the top of the page. Remembered per person in this
+ * browser, so a panel someone never uses stays minimised on every item.
+ *
+ * The state is a class on the section, never `hidden` (the Kit panel and Used
+ * in's switch use that): the stock trail and Suppliers replace their whole
+ * panel, heading and button included, when they load and after every save.
+ * The section outlives that, so a minimised panel stays minimised; the
+ * observer puts its button back.
+ */
+function wireItemPanels() {
+  const remembered = minimisedPanels();
+  for (const section of itemPanelSections()) {
+    section.classList.add("can-min");
+    setPanelMinimised(section, remembered.has(section.id));
+    new MutationObserver(() => syncMinimiseButton(section)).observe(section, { childList: true });
+    section.addEventListener("click", (e) => {
+      // Its own button, or its own heading (not a link, field or other button in it).
+      const btn = e.target.closest(".panel-min-btn");
+      const head = e.target.closest("h2");
+      if (btn ? btn.parentElement !== section : !head || head.parentElement !== section) return;
+      if (!btn && e.target.closest("a, input, select, textarea, label, button")) return;
+      const minimised = !section.classList.contains("is-min");
+      setPanelMinimised(section, minimised);
+      rememberMinimised(withPanel(minimisedPanels(), section.id, minimised));
+    });
+  }
+  for (const [id, minimised] of [
+    ["item-panels-min", true],
+    ["item-panels-open", false],
+  ]) {
+    document.getElementById(id)?.addEventListener("click", () => {
+      for (const section of itemPanelSections()) setPanelMinimised(section, minimised);
+      rememberMinimised(everyPanel(minimised));
+    });
+  }
 }
 
 /**

@@ -1,0 +1,13 @@
+{
+  "version": "1.24.0",
+  "stage": "Stage 26: Item page panels",
+  "note": "1.24 changes only the item page, in the browser (Allied's feedback, 9 Dec 2026): Purchase history moves to the top of the right-hand column when the item has bills, every item-page panel gets a minimise button, and Minimise all / Expand all sit at the top, remembered per person in the browser (public/item-panels.js, dashboard.js, dashboard.css). No src/ file changes and no new field, so every capture must be identical apart from the release block /sync/status reports.",
+  "reviewed": "9 Dec 2026, on the local copy as synced 9 Dec 11:49 NZ, through the local preview on port 3112, GET only: 1.23 (main, db60f20, tag v1.23.0) as captures/20261209-1.24-before-1.23, then this tree as captures/20261209-1.24, back to back: 1 difference (release.version 1.23.0 -> 1.24.0), allowed, 0 not allowed. The review fixes made after the captures touched public/ and the docs only; no src/ file differs from 1.23. In the browser on the copy (admin, then Gwen on the same browser): WR16301.5S16 has Purchase history just above Stock outlook on the right; BP1675S16 (never billed) keeps it at the foot of the left column; a minimised panel stays minimised on the next item; Minimise all carries to the next item, the stock trail and Suppliers included once they load, and the Kit panel stays hidden on a non-kit; Expand all forgets the entry; a jump to a minimised panel opens it without changing what is remembered; Gwen starts with every panel open. Independent review (three reviewers: behaviour, rules, layout): no behaviour bug; wording, the check text, the button's place (now beside the heading) and two tests fixed.",
+  "allow": [
+    {
+      "file": "sync-status.json",
+      "path": "release",
+      "why": "every deploy reports its own version (1.23.0 -> 1.24.0) and commit"
+    }
+  ]
+}
