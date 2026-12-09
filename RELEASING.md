@@ -984,6 +984,8 @@ Rollback: R1, redeploy 1.22 (`89862f1`, tag `v1.22.0`). Its boot runs `CREATE OR
 
 A UI release (1.24.0): browser only, no figure moves, nothing is written. 1.23 went live on 9 Dec 2026 (`db60f20`, tag `v1.23.0`).
 
+As shipped: on Thu 10 Dec 2026 just after midday NZ, at Anthony's request ("Yes, push 1.24"), outside the 18:00–23:15 window and before a business day's soak of 1.23 (a UI release may follow the next evening). The sync rules held: pushed after the 11:45 run had finished with success and more than 15 minutes from it. The staff-guide screenshots were not retaken before the push.
+
 Before the evening:
 - [ ] Set the 1.24.0 RELEASES entry's `date` to the ship date, then `DATABASE_URL= npm run build`.
 - [ ] Refresh the local copy; capture 1.23 (`main`, `db60f20`) and this tree back to back; `diff --allow scripts/expected/1.24.0.json`: only `release`, 0 not allowed.

@@ -123,8 +123,8 @@ const UI_VERSION = "1.24.0";
 const RELEASES = [
   {
     version: "1.24.0",
-    // Provisional: set to the day it ships.
-    date: "2026-12-09",
+    // The ship date: pushed on Thu 10 Dec 2026 NZ, just after the 11:45 sync, at Anthony's request.
+    date: "2026-12-10",
     stage: "Stage 26: Item page panels",
     title: "Item pages: Purchase history moved up, and panels you can minimise",
     summary: "Purchase history now sits just above Stock outlook, so a busy item's latest deliveries are easy to find. Every panel has a − button to fold it to its heading, with Minimise all and Expand all at the top. Your choice is kept on this browser.",
